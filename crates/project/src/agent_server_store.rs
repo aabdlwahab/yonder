@@ -234,7 +234,10 @@ fn expand_home_in_env(env: &HashMap<String, String>) -> HashMap<String, String> 
     env.iter()
         .map(|(key, value)| {
             let value = match value.strip_prefix("~/") {
-                Some(relative) => paths::home_dir().join(relative).to_string_lossy().into_owned(),
+                Some(relative) => paths::home_dir()
+                    .join(relative)
+                    .to_string_lossy()
+                    .into_owned(),
                 None => value.clone(),
             };
             (key.clone(), value)
@@ -795,8 +798,9 @@ impl AgentServerStore {
                     let (icon, display_name, source) = metadata
                         .remove(&agent_id)
                         .or_else(|| {
-                            let registry_id =
-                                AgentId(registry_id_for_agent(agent_id.as_ref()).to_string().into());
+                            let registry_id = AgentId(
+                                registry_id_for_agent(agent_id.as_ref()).to_string().into(),
+                            );
                             AgentRegistryStore::try_global(cx)
                                 .and_then(|store| store.read(cx).agent(&registry_id))
                                 .map(|s| {
@@ -1103,10 +1107,27 @@ fn versioned_archive_cache_dir(
 // so we only ever remove directories that we created ourselves.
 const VERSIONED_ARCHIVE_CACHE_DIR_PREFIX: &str = "v_";
 
+/// Programs running on this machine, by the path they were started from.
+/// An agent update must not delete the folder of a version that is still
+/// running: a long-lived agent (the Dispatch hub's, say) starts more programs
+/// from its own folder later, and they would be missing.
+fn running_program_paths() -> Vec<PathBuf> {
+    let system =
+        sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing().with_processes(
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+        ));
+    system
+        .processes()
+        .values()
+        .filter_map(|process| process.exe().map(Path::to_path_buf))
+        .collect()
+}
+
 async fn remove_stale_versioned_archive_cache_dirs(
     fs: Arc<dyn Fs>,
     base_dir: &Path,
     current_version_dir: &Path,
+    running_programs: &[PathBuf],
 ) -> Result<()> {
     let Some(current_dir_name) = current_version_dir.file_name() else {
         return Ok(());
@@ -1148,6 +1169,13 @@ async fn remove_stale_versioned_archive_cache_dirs(
         // This avoids racing with a concurrent extraction of a different version
         // that finished after we cached the current version's mtime.
         if !current_mtime.bad_is_greater_than(entry_metadata.mtime) {
+            continue;
+        }
+        if running_programs
+            .iter()
+            .any(|program| program.starts_with(&entry))
+        {
+            log::info!("keeping {entry:?}: a program from it is still running");
             continue;
         }
 
@@ -1342,9 +1370,15 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 let dir = dir.clone();
                 let version_dir = version_dir.clone();
                 async move {
-                    remove_stale_versioned_archive_cache_dirs(fs, &dir, &version_dir)
-                        .await
-                        .log_err();
+                    let running_programs = running_program_paths();
+                    remove_stale_versioned_archive_cache_dirs(
+                        fs,
+                        &dir,
+                        &version_dir,
+                        &running_programs,
+                    )
+                    .await
+                    .log_err();
                 }
             })
             .detach();
@@ -1824,13 +1858,21 @@ mod tests {
     #[test]
     fn account_variant_env_expands_home_relative_paths() {
         let env = HashMap::from_iter([
-            ("CLAUDE_CONFIG_DIR".to_string(), "~/.claude-work".to_string()),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "~/.claude-work".to_string(),
+            ),
             ("OTHER".to_string(), "/absolute".to_string()),
         ]);
         let expanded = expand_home_in_env(&env);
         assert_eq!(
             expanded.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-            Some(paths::home_dir().join(".claude-work").to_string_lossy().as_ref())
+            Some(
+                paths::home_dir()
+                    .join(".claude-work")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
         assert_eq!(expanded.get("OTHER").map(String::as_str), Some("/absolute"));
     }
@@ -2336,6 +2378,7 @@ mod tests {
             serde_json::json!({
                 "v_old_1": {},
                 "v_old_2": {},
+                "v_old_running": { "agent": "" },
                 "other": {},
             }),
         )
@@ -2351,6 +2394,7 @@ mod tests {
             fs.clone() as Arc<dyn Fs>,
             base_dir,
             &current_version_dir,
+            &[base_dir.join("v_old_running/agent")],
         )
         .await
         .unwrap();
@@ -2377,6 +2421,7 @@ mod tests {
                 "v_current".to_string(),
                 "v_newer".to_string(),
                 "v_not_a_dir".to_string(),
+                "v_old_running".to_string(),
             ]
         );
     }
