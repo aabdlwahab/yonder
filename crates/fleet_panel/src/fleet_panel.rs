@@ -6,7 +6,7 @@ use std::{
 };
 
 use agent_ui::{
-    Agent, AgentPanel, ThreadId,
+    Agent, ThreadId,
     thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
 };
 use anyhow::{Result, anyhow};
@@ -19,7 +19,7 @@ use futures::channel::oneshot;
 use gpui::{
     Action, App, AsyncApp, AsyncWindowContext, Context, DismissEvent, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, Global, Pixels, Render, SharedString, Subscription, Task,
-    WeakEntity, Window, actions, px, relative,
+    WeakEntity, Window, actions, px,
 };
 use picker::{Picker, PickerDelegate};
 use project::{Event as ProjectEvent, Project};
@@ -47,6 +47,9 @@ use workspace::{
 use zed_actions::OpenRemote;
 
 mod dispatch_section;
+mod left_pane;
+
+use left_pane::{LeftPaneView, PinnedProjects, ProjectsData};
 
 actions!(
     fleet_panel,
@@ -86,6 +89,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(FleetActivity);
     agent_ui::set_thread_opener(open_thread_metadata, cx);
     load_routes(cx);
+    left_pane::load_pinned_projects(cx);
     watch_primaries(cx);
     cx.on_window_closed(|cx, _| cx.update_global::<FleetActivity, _>(|_, _| {}))
         .detach();
@@ -252,16 +256,6 @@ fn thread_activity_style(activity: ThreadActivity) -> (IconName, Color, &'static
     }
 }
 
-/// The status pill on an inbox card. An unread thread is one that finished
-/// while you were looking elsewhere.
-fn inbox_status(activity: ThreadActivity) -> (&'static str, Color) {
-    match activity {
-        ThreadActivity::WaitingForApproval => ("Needs approval", Color::Error),
-        ThreadActivity::Running => ("Running", Color::Warning),
-        ThreadActivity::Unread => ("Done", Color::Success),
-    }
-}
-
 fn short_age(updated_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = (now - updated_at).num_seconds().max(0);
     match seconds {
@@ -295,6 +289,8 @@ struct FleetProject {
     machine_label: SharedString,
     name: SharedString,
     paths: PathList,
+    /// When the project was last opened, for projects from history.
+    opened_at: Option<DateTime<Utc>>,
 }
 
 impl FleetProject {
@@ -315,6 +311,7 @@ impl FleetProject {
             machine_label,
             name: name.into(),
             paths,
+            opened_at: None,
         })
     }
 
@@ -346,7 +343,9 @@ impl FleetProject {
             }
             _ => return None,
         };
-        Self::new(location, recent.paths)
+        let mut project = Self::new(location, recent.paths)?;
+        project.opened_at = Some(recent.timestamp);
+        Some(project)
     }
 
     fn description(&self) -> String {
@@ -1091,6 +1090,8 @@ pub struct FleetPanel {
     app_state: Arc<AppState>,
     recent_projects: Vec<FleetProject>,
     load_recent_projects: Option<Task<()>>,
+    /// Set when a refresh was asked for while one was loading.
+    reload_recent_projects: bool,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     _workspace_subscription: Option<Subscription>,
     _project_subscription: Subscription,
@@ -1109,6 +1110,17 @@ pub struct FleetPanel {
     live_tick: Option<Task<()>>,
     _hub_subscription: Option<Subscription>,
     _filter_subscription: Subscription,
+    /// What the pane shows next to its activity bar.
+    view: LeftPaneView,
+    /// The width to unfold to after folding the pane down to its strip.
+    unfolded_width: Option<Pixels>,
+    /// Machines showing all their projects instead of the newest few.
+    expanded_machines: HashSet<String>,
+    /// Whether the Threads view lists all recent threads.
+    show_all_threads: bool,
+    project_filter: Entity<Editor>,
+    _project_filter_subscription: Subscription,
+    _pins_subscription: Subscription,
 }
 
 impl FleetPanel {
@@ -1140,7 +1152,25 @@ impl FleetPanel {
                 cx.notify();
             }
         });
+        let project_filter = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Find a project on any machine", window, cx);
+            editor
+        });
+        let project_filter_subscription = cx.subscribe(&project_filter, |_, _, event, cx| {
+            if matches!(event, EditorEvent::BufferEdited) {
+                cx.notify();
+            }
+        });
+        let saved = left_pane::load_left_pane(cx);
         let mut panel = Self {
+            view: saved.view,
+            unfolded_width: saved.unfolded_width.map(px),
+            expanded_machines: HashSet::default(),
+            show_all_threads: false,
+            project_filter,
+            _project_filter_subscription: project_filter_subscription,
+            _pins_subscription: cx.observe_global::<PinnedProjects>(|_, cx| cx.notify()),
             workspace,
             app_state,
             focus_handle: cx.focus_handle(),
@@ -1150,6 +1180,7 @@ impl FleetPanel {
             hover_prewarm: None,
             recent_projects: Vec::new(),
             load_recent_projects: None,
+            reload_recent_projects: false,
             multi_workspace: None,
             _workspace_subscription: None,
             _project_subscription: cx.subscribe(project, |_, _, event, cx| {
@@ -1191,8 +1222,13 @@ impl FleetPanel {
     }
 
     /// Runs while the workspace may still be mid-update (the panel is created
-    /// inside it), so it must not read the workspace entity.
+    /// inside it), so it must not read the workspace entity. A refresh asked
+    /// for while one is loading runs after it, instead of cancelling it.
     fn refresh_recent_projects(&mut self, cx: &mut Context<Self>) {
+        if self.load_recent_projects.is_some() {
+            self.reload_recent_projects = true;
+            return;
+        }
         let fs = self.app_state.fs.clone();
         let db = WorkspaceDb::global(cx);
         self.load_recent_projects = Some(cx.spawn(async move |this, cx| {
@@ -1206,6 +1242,18 @@ impl FleetPanel {
                     .into_iter()
                     .filter_map(FleetProject::from_recent)
                     .collect();
+                log::debug!(
+                    "fleet: loaded {} recent projects, {} on this computer",
+                    this.recent_projects.len(),
+                    this.recent_projects
+                        .iter()
+                        .filter(|project| matches!(project.location, ProjectLocation::Local))
+                        .count()
+                );
+                this.load_recent_projects = None;
+                if std::mem::take(&mut this.reload_recent_projects) {
+                    this.refresh_recent_projects(cx);
+                }
                 cx.notify();
             })
             .log_err();
@@ -1303,40 +1351,6 @@ impl FleetPanel {
             });
         }
         cx.notify();
-    }
-
-    fn render_network_switch(&self, names: &[String], cx: &App) -> impl IntoElement {
-        let current = cx
-            .try_global::<SshRoutes>()
-            .and_then(|routes| routes.fleet.clone());
-        let button = |id: SharedString, label: SharedString, route: Option<String>| {
-            let selected = current == route;
-            Button::new(id, label)
-                .label_size(LabelSize::Small)
-                .style(ButtonStyle::Subtle)
-                .toggle_state(selected)
-                .selected_style(ButtonStyle::Filled)
-                .on_click(move |_, _, cx| set_fleet_route(route.clone(), cx))
-        };
-        h_flex()
-            .px_2()
-            .pb_1()
-            .gap_1()
-            .flex_wrap()
-            .child(
-                Label::new("Network")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mr_1(),
-            )
-            .child(button("fleet-network-auto".into(), "Auto".into(), None))
-            .children(names.iter().enumerate().map(|(index, name)| {
-                button(
-                    SharedString::from(format!("fleet-network-{index}")),
-                    SharedString::from(name.clone()),
-                    Some(name.clone()),
-                )
-            }))
     }
 
     fn render_route_badge(
@@ -1445,18 +1459,24 @@ impl FleetPanel {
     }
 
     fn machines(&self, workspace: &Workspace, cx: &App) -> Vec<FleetMachine> {
+        group_projects(
+            configured_machines(cx),
+            self.open_projects(workspace, cx),
+            self.recent_projects.iter().cloned(),
+        )
+    }
+
+    /// Projects open in this window, the current one first.
+    fn open_projects(&self, workspace: &Workspace, cx: &App) -> Vec<FleetProject> {
         let current = FleetProject::from_workspace(workspace, cx);
         let multi = workspace.multi_workspace().and_then(WeakEntity::upgrade);
         let others = multi
             .iter()
             .flat_map(|multi| multi.read(cx).workspaces())
             .filter(|other| other.entity_id() != self.workspace.entity_id())
-            .filter_map(|other| FleetProject::from_workspace(other.read(cx), cx));
-        group_projects(
-            configured_machines(cx),
-            current.into_iter().chain(others),
-            self.recent_projects.iter().cloned(),
-        )
+            .filter_map(|other| FleetProject::from_workspace(other.read(cx), cx))
+            .collect::<Vec<_>>();
+        current.into_iter().chain(others).collect()
     }
 
     fn open_project(
@@ -1491,384 +1511,97 @@ impl FleetPanel {
             )
             .into_any_element()
     }
-
-    /// Threads that are running, need approval, or finished unread, as cards
-    /// across every machine. Approvals sort first (see `fleet_threads`).
-    fn render_active_threads(&self, window: &Window, cx: &App) -> impl IntoElement {
-        let threads = fleet_threads(true, window, cx);
-        let workspace = self.workspace.upgrade();
-        let visible_thread = workspace.as_ref().and_then(|workspace| {
-            let workspace = workspace.read(cx);
-            workspace
-                .panel::<AgentPanel>(cx)
-                .and_then(|panel| panel.read(cx).visible_thread_id(workspace, cx))
-        });
-        let agent_store = workspace.as_ref().map(|workspace| {
-            workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .agent_server_store()
-                .clone()
-        });
-        let colors = cx.theme().colors();
-        let (idle_border, focused_border, card_background) = (
-            colors.border_variant,
-            colors.border_focused,
-            colors.editor_background,
-        );
-        let now = Utc::now();
-        let count = threads.len();
-
-        v_flex()
-            .pb_2()
-            .mb_1()
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1()
-                    .child(
-                        Label::new("Active")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .when(count > 0, |this| {
-                        this.child(
-                            Label::new(format!("· {count}"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                    }),
-            )
-            .when(threads.is_empty(), |this| {
-                this.child(
-                    div().px_3().py_1().child(
-                        Label::new("No active threads")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
-                )
-            })
-            .child(
-                v_flex()
-                    .px_2()
-                    .gap_1p5()
-                    .children(threads.into_iter().filter_map(|thread| {
-                        let activity = thread.activity?;
-                        let (status, status_color) = inbox_status(activity);
-                        let agent_id = thread.metadata.agent_id.clone();
-                        let agent_name = agent_store
-                            .as_ref()
-                            .and_then(|store| store.read(cx).agent_display_name(&agent_id))
-                            .unwrap_or_else(|| agent_id.0.clone());
-                        let agent_icon = match agent_store
-                            .as_ref()
-                            .and_then(|store| store.read(cx).agent_icon(&agent_id))
-                        {
-                            Some(svg) => Icon::from_external_svg(svg),
-                            None => Icon::new(
-                                Agent::from(agent_id).icon().unwrap_or(IconName::ZedAgent),
-                            ),
-                        };
-                        let title = thread.metadata.display_title();
-                        let selected = visible_thread == Some(thread.metadata.thread_id);
-                        let description =
-                            format!("{title} · {agent_name} · {} · {status}", thread.location);
-                        Some(
-                            v_flex()
-                                .id(SharedString::from(format!(
-                                    "fleet-inbox-{}",
-                                    thread.metadata.thread_id.to_key_string()
-                                )))
-                                .w_full()
-                                .gap_0p5()
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if selected {
-                                    focused_border
-                                } else {
-                                    idle_border
-                                })
-                                .bg(card_background)
-                                .cursor_pointer()
-                                .hover(move |style| style.border_color(focused_border))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(agent_icon.size(IconSize::Small).color(Color::Muted))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(Label::new(title).truncate()),
-                                        )
-                                        .child(
-                                            Label::new(short_age(thread.metadata.updated_at, now))
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(status_color.color(cx).opacity(0.14))
-                                                .child(
-                                                    Label::new(status)
-                                                        .size(LabelSize::XSmall)
-                                                        .color(status_color),
-                                                ),
-                                        )
-                                        .child(
-                                            Label::new(agent_name)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted)
-                                                .single_line(),
-                                        )
-                                        .when(thread.remote_control, |this| {
-                                            this.child(
-                                                Icon::new(IconName::Share)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Accent),
-                                            )
-                                        })
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Label::new(thread.location.clone())
-                                                    .size(LabelSize::XSmall)
-                                                    .color(Color::Muted)
-                                                    .truncate(),
-                                            ),
-                                        ),
-                                )
-                                .tooltip(Tooltip::text(description))
-                                .on_click(move |_, window, cx| {
-                                    open_fleet_thread(thread.clone(), window, cx)
-                                }),
-                        )
-                    })),
-            )
-    }
 }
 
 impl Render for FleetPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.upgrade();
-        let (machines, active) = if let Some(workspace) = &workspace {
-            let workspace = workspace.read(cx);
-            let primaries = primary_addresses(&configured_machines(cx));
-            let active = FleetProject::from_workspace(workspace, cx)
-                .map(|project| project.on_primary(&primaries));
-            (self.machines(workspace, cx), active)
-        } else {
-            (Vec::new(), None)
-        };
-        if let Some(workspace) = workspace {
-            self.observe_workspace(&workspace, cx);
+        if let Some(workspace) = &workspace {
+            self.observe_workspace(workspace, cx);
         }
-        let has_remote_machines = machines
-            .iter()
-            .any(|machine| machine.key != LOCAL_MACHINE_KEY);
         let configured = configured_machines(cx);
         let network_names = network_names(&configured);
-        let configured = configured
-            .into_iter()
-            .map(|options| (ssh_machine_key(&options), options))
-            .collect::<HashMap<_, _>>();
+        let primaries = primary_addresses(&configured);
         let clients = remote_clients(Some(window), cx);
         self.observe_clients(&clients, cx);
-        let mut machine_status =
-            HashMap::<String, (Option<ConnectionRoute>, ConnectionState)>::default();
-        for client in &clients {
-            let client = client.read(cx);
-            let Some(options) = ssh_options(client) else {
-                continue;
-            };
-            let status = (client.route(), client.connection_state());
-            machine_status
-                .entry(ssh_machine_key(options))
-                .and_modify(|current| {
-                    if current.1 != ConnectionState::Connected {
-                        *current = status.clone();
-                    }
-                })
-                .or_insert(status);
-        }
-
-        let dispatch_section = self.render_dispatch_section(window, cx);
-        let mut list = v_flex()
-            .id("fleet-panel-list")
-            .size_full()
-            .overflow_y_scroll()
-            .py_1()
-            .when(!network_names.is_empty(), |list| {
-                list.child(self.render_network_switch(&network_names, cx))
-            })
-            .when(
-                window
-                    .root::<MultiWorkspace>()
-                    .flatten()
-                    .is_some_and(|workspace| workspace.read(cx).multi_workspace_enabled(cx)),
-                |list| list.child(self.render_active_threads(window, cx)),
-            )
-            .children(dispatch_section);
-
-        for (machine_index, machine) in machines.into_iter().enumerate() {
-            let is_local = machine.key == LOCAL_MACHINE_KEY;
-            let expanded = !self.collapsed_machines.contains(&machine.key);
-
-            list = list.child(
-                ListItem::new(SharedString::from(format!("fleet-machine-{machine_index}")))
-                    .spacing(ListItemSpacing::Sparse)
-                    .toggle(Some(expanded))
-                    .on_toggle(cx.listener({
-                        let key = machine.key.clone();
-                        move |this, _, _, cx| this.toggle_machine(&key, cx)
-                    }))
-                    .on_click(cx.listener({
-                        let key = machine.key.clone();
-                        move |this, _, _, cx| this.toggle_machine(&key, cx)
-                    }))
-                    .start_slot(
-                        Icon::new(if is_local {
-                            IconName::Screen
-                        } else {
-                            IconName::Server
-                        })
-                        .color(Color::Muted),
-                    )
-                    .child(Label::new(machine.label.clone()))
-                    .end_slot(
-                        h_flex()
-                            .gap_1()
-                            .when_some(
-                                configured
-                                    .get(&machine.key)
-                                    .filter(|options| !options.secondary_hosts.is_empty()),
-                                |row, options| {
-                                    row.child(self.render_route_badge(
-                                        machine_index,
-                                        options,
-                                        machine_status.get(&machine.key),
-                                        cx,
-                                    ))
-                                },
-                            )
-                            .child(
-                                Label::new(machine.projects.len().to_string())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
-                    .tooltip(Tooltip::text(machine.key.clone())),
-            );
-
-            if !expanded {
-                continue;
-            }
-
-            if is_local {
-                list = list.child(
-                    ListItem::new("fleet-open-folder")
-                        .spacing(ListItemSpacing::Sparse)
-                        .indent_level(1)
-                        .start_slot(Icon::new(IconName::Plus).color(Color::Muted))
-                        .child(Label::new("Open Folder…").color(Color::Muted))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(workspace::Open::default().boxed_clone(), cx)
-                        }),
-                );
-            }
-
-            for (project_index, project) in machine.projects.iter().enumerate() {
-                let is_active = active.as_ref().is_some_and(|current| {
-                    current.machine_key == machine.key && current.paths == project.paths
-                });
-
-                list = list.child(
-                    ListItem::new(SharedString::from(format!(
-                        "fleet-project-{machine_index}-{project_index}"
-                    )))
-                    .spacing(ListItemSpacing::Sparse)
-                    .indent_level(1)
-                    .toggle_state(is_active)
-                    .start_slot(Icon::new(IconName::Folder).color(Color::Muted))
-                    .child(Label::new(project.name.clone()))
-                    .tooltip(Tooltip::text(project.description()))
-                    .on_hover(cx.listener({
-                        let project = project.clone();
-                        move |this, hovered: &bool, _, cx| {
-                            this.hover_project(&project, *hovered, cx)
-                        }
-                    }))
-                    .on_click(cx.listener({
-                        let project = project.clone();
-                        move |this, _, window, cx| this.open_project(&project, window, cx)
-                    })),
-                );
-            }
-        }
-
-        if !has_remote_machines {
-            list = list.child(self.render_empty_state());
-        }
-
-        let content = if let Some(files) = self
-            .file_tree
-            .as_ref()
-            .filter(|files| files.position(window, cx) == self.position)
-        {
-            let section_title = |text| {
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_1p5()
-                    .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
-            };
-            v_flex()
-                .size_full()
-                .child(
-                    v_flex()
-                        .h(relative(0.44))
-                        .flex_none()
-                        .min_h_0()
-                        .border_b_1()
-                        .border_color(cx.theme().colors().border_variant)
-                        .child(section_title("Fleet"))
-                        .child(list.flex_1().min_h_0()),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .child(section_title("Files"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(files.to_any()),
-                        ),
-                )
-                .into_any_element()
+        let threads = if Self::threads_available(window, cx) {
+            fleet_threads(true, window, cx)
         } else {
-            list.into_any_element()
+            Vec::new()
         };
-        v_flex()
+        let current_project = workspace.as_ref().and_then(|workspace| {
+            FleetProject::from_workspace(workspace.read(cx), cx)
+                .map(|project| project.on_primary(&primaries).pin_key())
+        });
+        let approvals = left_pane::approvals(&threads, current_project.as_deref(), &primaries);
+
+        let content = match self.effective_view(window, cx) {
+            LeftPaneView::Projects => {
+                let (machines, open, active) = if let Some(workspace) = &workspace {
+                    let workspace = workspace.read(cx);
+                    let open = self
+                        .open_projects(workspace, cx)
+                        .into_iter()
+                        .map(|project| project.on_primary(&primaries))
+                        .collect::<Vec<_>>();
+                    let active = FleetProject::from_workspace(workspace, cx)
+                        .map(|project| project.on_primary(&primaries));
+                    (self.machines(workspace, cx), open, active)
+                } else {
+                    (Vec::new(), Vec::new(), None)
+                };
+                let mut machine_status =
+                    HashMap::<String, (Option<ConnectionRoute>, ConnectionState)>::default();
+                for client in &clients {
+                    let client = client.read(cx);
+                    let Some(options) = ssh_options(client) else {
+                        continue;
+                    };
+                    let status = (client.route(), client.connection_state());
+                    machine_status
+                        .entry(ssh_machine_key(options))
+                        .and_modify(|current| {
+                            if current.1 != ConnectionState::Connected {
+                                *current = status.clone();
+                            }
+                        })
+                        .or_insert(status);
+                }
+                let data = ProjectsData {
+                    machines,
+                    open,
+                    active,
+                    configured: configured
+                        .into_iter()
+                        .map(|options| (ssh_machine_key(&options), options))
+                        .collect(),
+                    machine_status,
+                    threads: left_pane::threads_by_project(&threads, &primaries),
+                };
+                self.render_projects_view(data, cx)
+            }
+            LeftPaneView::Files => self.render_files_view(window, cx),
+            LeftPaneView::Threads => self.render_threads_view(window, cx),
+            LeftPaneView::Dispatch => self.render_dispatch_view(window, cx),
+        };
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(content);
+        let strip = self.render_activity_bar(approvals, &network_names, window, cx);
+        h_flex()
             .key_context("FleetPanel")
             .track_focus(&self.focus_handle)
             .size_full()
-            .child(content)
+            .map(|pane| {
+                if self.position == DockPosition::Right {
+                    pane.child(content).child(strip)
+                } else {
+                    pane.child(strip).child(content)
+                }
+            })
     }
 }
 
@@ -1908,7 +1641,7 @@ impl Panel for FleetPanel {
     }
 
     fn default_size(&self, _window: &Window, _cx: &App) -> Pixels {
-        px(240.)
+        px(300.)
     }
 
     fn icon(&self, _window: &Window, _cx: &App) -> Option<IconName> {
