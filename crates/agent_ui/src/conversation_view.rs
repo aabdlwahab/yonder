@@ -11970,6 +11970,69 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_latest_user_message_is_pinned_once_scrolled_past(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Response 1".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread = conversation_view
+            .read_with(cx, |view, cx| {
+                view.active_thread().map(|r| r.read(cx).thread.clone())
+            })
+            .unwrap();
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Prompt 1", cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Response 2".into()),
+        )]);
+        thread
+            .update(cx, |thread, cx| {
+                thread.send_raw("Prompt   2\nwith a second line", cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // Entries layout is: [User1, Assistant1, User2, Assistant2]
+        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+            let scroll_to = |view: &mut ThreadView, item_ix| {
+                view.list_state.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            };
+
+            scroll_to(view, 3);
+            assert_eq!(
+                view.pinned_latest_turn(cx),
+                Some((2, "Prompt 2 with a second line".into())),
+                "the latest prompt should be pinned while its reply is read"
+            );
+
+            scroll_to(view, 2);
+            assert_eq!(
+                view.pinned_latest_turn(cx),
+                None,
+                "the prompt itself is in view"
+            );
+
+            scroll_to(view, 1);
+            assert_eq!(
+                view.pinned_latest_turn(cx),
+                None,
+                "an earlier turn is in view"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_restore_scroll_position_survives_deferred_markdown_parsing(
         cx: &mut TestAppContext,
     ) {

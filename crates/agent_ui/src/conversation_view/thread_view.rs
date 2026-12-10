@@ -787,6 +787,9 @@ pub struct ThreadView {
     step_timings: RefCell<HashMap<StepKey, StepTiming>>,
     /// Whether the message box currently says "Queue another message…".
     queue_placeholder_shown: bool,
+    /// Whether the latest user message is pinned above the conversation,
+    /// so scrolling redraws the view only when that changes.
+    latest_turn_pinned: bool,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
@@ -1342,6 +1345,7 @@ impl ThreadView {
             subagent_scroll_handles: RefCell::new(HashMap::default()),
             step_timings: RefCell::new(HashMap::default()),
             queue_placeholder_shown: false,
+            latest_turn_pinned: false,
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
@@ -1406,6 +1410,11 @@ impl ThreadView {
                             });
                         }
                         this.schedule_save(cx);
+                        let pinned = this.pinned_latest_turn(cx).is_some();
+                        if pinned != this.latest_turn_pinned {
+                            this.latest_turn_pinned = pinned;
+                            cx.notify();
+                        }
                     });
                 });
             });
@@ -8535,6 +8544,100 @@ impl ThreadView {
         .flex_grow_1()
     }
 
+    /// The latest user message and its text, once its top has scrolled above
+    /// the conversation, so the reply can be read with the question in view.
+    pub(crate) fn pinned_latest_turn(&self, cx: &App) -> Option<(usize, SharedString)> {
+        if self.is_subagent() {
+            return None;
+        }
+        let entries = self.thread.read(cx).entries();
+        let (entry_ix, message) =
+            entries
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(entry_ix, entry)| match entry {
+                    AgentThreadEntry::UserMessage(message)
+                        if !message.content.source_blocks().is_empty() =>
+                    {
+                        Some((entry_ix, message))
+                    }
+                    _ => None,
+                })?;
+        if self.editing_message == Some(entry_ix)
+            || self.list_state.logical_scroll_top().item_ix <= entry_ix
+        {
+            return None;
+        }
+        let text = Self::submission_text_parts(message.content.source_blocks())
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.is_empty()).then(|| (entry_ix, text.into()))
+    }
+
+    fn render_pinned_latest_turn(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pinned = self.pinned_latest_turn(cx);
+        self.latest_turn_pinned = pinned.is_some();
+        let (entry_ix, text) = pinned?;
+        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let colors = cx.theme().colors();
+        let opaque_window =
+            cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
+        let card = h_flex()
+            .id("pinned-latest-turn")
+            .w_full()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.editor_background)
+            .when(opaque_window, |this| this.shadow_sm())
+            .cursor_pointer()
+            .hover(|this| this.bg(colors.element_hover))
+            .tooltip(Tooltip::text("Scroll to this message"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(colors.text)
+                    .line_clamp(2)
+                    .child(text),
+            )
+            .child(
+                Icon::new(IconName::ArrowUp)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.list_state.scroll_to(ListOffset {
+                    item_ix: entry_ix,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            }));
+        Some(
+            h_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .justify_center()
+                .px_3()
+                .pt_1p5()
+                .child(
+                    div()
+                        .when_some(max_content_width, |this, max_width| this.max_w(max_width))
+                        .w_full()
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_entry(
         &self,
         entry_ix: usize,
@@ -8814,9 +8917,7 @@ impl ThreadView {
                                 .border_color(cx.theme().colors().text_accent)
                                 .child(
                                     Label::new(
-                                        author
-                                            .clone()
-                                            .unwrap_or_else(|| self.agent_display_name.clone()),
+                                        author.unwrap_or_else(|| self.agent_display_name.clone()),
                                     )
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
@@ -15545,10 +15646,13 @@ impl Render for ThreadView {
             })
             .map(|this| {
                 if has_messages {
+                    let pinned_latest_turn = self.render_pinned_latest_turn(cx);
                     this.flex_1()
                         .size_full()
+                        .relative()
                         .child(self.render_entries(cx))
                         .vertical_scrollbar_for(&list_state, window, cx)
+                        .children(pinned_latest_turn)
                         .into_any()
                 } else {
                     this.into_any()
