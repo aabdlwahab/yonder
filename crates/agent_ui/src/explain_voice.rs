@@ -6,22 +6,28 @@
 //! call opens with a short recorded "اشرحلي". Each word it then says arrives
 //! on the data channel and moves the diagram to the step that word is in.
 
-use std::time::{Duration, Instant};
-
 use agent_client_protocol::v2::schema as acp;
-use anyhow::{Result, anyhow, bail};
-use explain_ui::{ExplainScene, Narrator, Voice};
-use futures::channel::mpsc;
-use futures::{FutureExt as _, StreamExt as _};
-use gpui::{App, AppContext as _, AsyncApp, Global, Task, WeakEntity};
-use livekit_client::{RealtimeVoice, VoiceEvent};
-use serde_json::Value;
+use explain_ui::{ExplainScene, Voice};
+use gpui::{App, Global, Task, WeakEntity};
 
-use crate::hub_sync::HubSync;
+#[cfg(feature = "audio")]
+use {
+    crate::hub_sync::HubSync,
+    anyhow::{Result, anyhow, bail},
+    explain_ui::Narrator,
+    futures::channel::mpsc,
+    futures::{FutureExt as _, StreamExt as _},
+    gpui::{AppContext as _, AsyncApp},
+    livekit_client::{RealtimeVoice, VoiceEvent},
+    serde_json::Value,
+    std::time::{Duration, Instant},
+};
 
 /// What the voice hears for this long after the start clip is the clip.
+#[cfg(feature = "audio")]
 const NARRATION_START: Duration = Duration::from_millis(2500);
 /// A call with nothing said for this long hangs up, to save the voice quota.
+#[cfg(feature = "audio")]
 const QUIET_LIMIT: Duration = Duration::from_secs(120);
 
 /// شعبنهالي's conversations on the hub all have ids that start with this.
@@ -33,6 +39,7 @@ pub(crate) fn is_explain(conversation: &acp::SessionId) -> bool {
 
 /// What the voice call is doing. While there's a call the microphone is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 pub(crate) enum VoiceStatus {
     Connecting,
     /// The voice is reading out loud.
@@ -41,6 +48,7 @@ pub(crate) enum VoiceStatus {
     Listening,
 }
 
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 struct ActiveVoice {
     scene: WeakEntity<ExplainScene>,
     conversation: acp::SessionId,
@@ -72,6 +80,7 @@ pub(crate) fn stop(conversation: &acp::SessionId, cx: &mut App) {
     }
 }
 
+#[cfg(feature = "audio")]
 fn set_status(scene: &WeakEntity<ExplainScene>, status: VoiceStatus, cx: &mut App) {
     let changed = cx
         .try_global::<ExplainVoice>()
@@ -97,6 +106,27 @@ pub(crate) fn toggle(scene: WeakEntity<ExplainScene>, conversation: acp::Session
     let Some(view) = scene.upgrade() else {
         return;
     };
+    // The voice call needs livekit's audio, which the headless hub and
+    // machine server are built without.
+    #[cfg(not(feature = "audio"))]
+    {
+        log::warn!("شعبنهالي voice: this build has no audio, so {conversation} can't talk");
+        view.update(cx, |view, cx| {
+            view.set_voice_error(Some("الصوت مش متاح في النسخة دي.".into()), cx)
+        });
+        return;
+    }
+    #[cfg(feature = "audio")]
+    start_call(scene, view, conversation, cx);
+}
+
+#[cfg(feature = "audio")]
+fn start_call(
+    scene: WeakEntity<ExplainScene>,
+    view: gpui::Entity<ExplainScene>,
+    conversation: acp::SessionId,
+    cx: &mut App,
+) {
     let Some((address, token)) = HubSync::try_global(cx).and_then(|hub| hub.read(cx).credentials())
     else {
         log::warn!("شعبنهالي voice: not connected to the hub");
@@ -152,6 +182,7 @@ pub(crate) fn toggle(scene: WeakEntity<ExplainScene>, conversation: acp::Session
     });
 }
 
+#[cfg(feature = "audio")]
 async fn run(
     scene: WeakEntity<ExplainScene>,
     address: String,
