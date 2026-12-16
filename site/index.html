@@ -48,6 +48,7 @@
           <a href="#desktops">Mac &amp; Ubuntu</a>
           <a href="#threads">Threads</a>
           <a href="#dispatch">Dispatch</a>
+          <a href="#explain" lang="ar">شعبنهالي</a>
           <a href="#program">The program</a>
           <a href="#get">Get it</a>
         </nav>
@@ -391,6 +392,50 @@ dedupe: <span class="kw">true</span></div>
               <div class="fact rv d2"><span class="k">notify</span><p><b>Your phone hears about it</b> when a thread needs an answer, a long turn finishes, or an agent stops.</p></div>
               <div class="fact rv d2"><span class="k">install</span><p><b>Add it to your Home Screen</b> and it opens like an app, straight into the thread that needs you.</p></div>
               <div class="fact rv d3"><span class="k">private</span><p><b>Only inside your Tailscale network.</b> The hub serves the page itself, and a phone has to be paired before it sees anything.</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= شعبنهالي ========================= -->
+      <section class="sec" id="explain">
+        <div class="wrap split">
+          <div>
+            <h2 class="rv">Have it explained, in Egyptian Arabic.</h2>
+            <p class="lead rv d1">
+              Tap <b lang="ar">شعبنهالي</b> under an agent's reply and it teaches you what the agent
+              did, the way a friend from Cairo would: in chapters, with diagrams that move as it
+              talks and a drawing of an everyday scene that makes the idea stick. Then ask it
+              about any part, out loud.
+            </p>
+            <div class="facts">
+              <div class="fact rv d1"><span class="k">chapters</span><p><b>Quick, Detailed or Deep.</b> It plans the lesson first, then teaches the mechanism, one example traced from start to end, and what breaks it.</p></div>
+              <div class="fact rv d2"><span class="k">draws</span><p><b>Flows, sequences, timelines and charts,</b> plus an original illustration in every chapter. The hub checks every picture before it reaches you.</p></div>
+              <div class="fact rv d2"><span class="k">speaks</span><p><b>Press <span lang="ar">اسمع</span> and it narrates,</b> lighting each word and each part of the diagram as it goes. Cut in with a question whenever you like.</p></div>
+              <div class="fact rv d3"><span class="k">where</span><p><b>On your phone's Dispatch page</b> and in its own tab in the Mac's agent panel.</p></div>
+            </div>
+          </div>
+          <div class="handset rv" id="explainer" aria-label="شعبنهالي explaining a voice agent's pipeline, one step at a time" role="img">
+            <div class="handset-screen ex-screen" dir="rtl" lang="ar">
+              <div class="handset-top" dir="ltr"><span>9:41</span><span>Dispatch</span></div>
+              <div class="ex-head">
+                <img class="ex-face" src="assets/shaabenhali.png" alt="" width="34" height="34" />
+                <div><b>شعبنهالي</b><span class="ex-chapter">الفصل 1 من 3</span></div>
+              </div>
+              <p class="ex-q">إزاي الـ agent يلحق يجهّز الرد وانت لسه بتتكلم؟</p>
+              <svg class="ex-flow" viewBox="0 0 240 232" aria-hidden="true">
+                <path class="ex-wire" d="M120 44 V70 M120 110 V136 M120 176 V194" />
+                <g class="ex-node" data-step="0"><rect x="40" y="6" width="160" height="38" rx="10" /><text x="120" y="30">المستخدم بيتكلم</text></g>
+                <g class="ex-node" data-step="1"><rect x="40" y="70" width="160" height="40" rx="10" /><text x="120" y="88">صوت لنص</text><text class="ex-term" x="120" y="102">ASR</text></g>
+                <g class="ex-node" data-step="2"><rect x="40" y="136" width="160" height="40" rx="10" /><text x="120" y="154">يجهّز الرد بدري</text><text class="ex-term" x="120" y="168">LLM</text></g>
+                <g class="ex-node" data-step="3"><rect x="40" y="194" width="160" height="34" rx="10" /><text x="120" y="215">أول صوت للمستخدم</text></g>
+                <circle class="ex-dot" cx="22" cy="25" r="5" />
+              </svg>
+              <p class="ex-say" id="ex-say"></p>
+              <div class="ex-controls" dir="ltr">
+                <span class="ex-steps"><i class="on"></i><i></i><i></i><i></i></span>
+                <span class="ex-listen" lang="ar"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>اسمع</span>
+              </div>
             </div>
           </div>
         </div>

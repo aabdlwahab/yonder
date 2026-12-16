@@ -311,4 +311,55 @@
       });
     }
   }
+  /* ---------- شعبنهالي: one chapter, narrated step by step ---------- */
+  var explainer = document.getElementById("explainer");
+  if (explainer) {
+    var lines = [
+      "المستخدم بيقول «احجزلي رحلة لباريس»، والصوت داخل حتة حتة.",
+      "الـ ASR بيحوّل الصوت لنص وهو لسه بيتكلم، من غير ما يستنى الجملة تخلص.",
+      "فالـ LLM يقدر يبدأ يجهّز الرد بدري، ويستنى بس يتأكد إن الكلام خلص.",
+      "ولما يخلص فعلاً، أول صوت يطلع على طول بدل ما يبدأ التفكير من الصفر."
+    ];
+    var stops = [0, 65, 131, 186];
+    var nodes = explainer.querySelectorAll(".ex-node");
+    var bars = explainer.querySelectorAll(".ex-steps i");
+    var dot = explainer.querySelector(".ex-dot");
+    var say = document.getElementById("ex-say");
+    var showStep = function (step, lit) {
+      nodes.forEach(function (node, index) {
+        node.classList.toggle("on", index === step);
+        node.classList.toggle("done", index < step);
+      });
+      bars.forEach(function (bar, index) { bar.classList.toggle("on", index === step); });
+      dot.style.transform = "translateY(" + stops[step] + "px)";
+      say.innerHTML = lines[step].split(" ").map(function (word) { return "<span>" + word + "</span>"; }).join(" ");
+      var words = say.querySelectorAll("span");
+      words.forEach(function (word, index) { word.classList.toggle("lit", lit || index === 0); });
+      return words;
+    };
+    if (reduce) {
+      showStep(1, true);
+    } else {
+      showStep(0, false);
+      whenSeen(explainer, function () {
+        var step = 0;
+        var play = function () {
+          var words = showStep(step, false);
+          var word = 0;
+          var speak = function () {
+            word += 1;
+            if (word < words.length) {
+              words[word].classList.add("lit");
+              setTimeout(speak, 260);
+            } else {
+              step = (step + 1) % lines.length;
+              setTimeout(play, step === 0 ? 2400 : 1100);
+            }
+          };
+          setTimeout(speak, 260);
+        };
+        play();
+      });
+    }
+  }
 })();
