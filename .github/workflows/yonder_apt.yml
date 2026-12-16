@@ -56,6 +56,22 @@ jobs:
           free -g
           df -h / /mnt || true
 
+      # Docker Hub sometimes refuses the runner's login (401), so pull the base
+      # image ourselves with retries and fall back to Google's mirror of it. The
+      # build then uses the local copy.
+      - name: Get the base image
+        run: |
+          docker logout >/dev/null 2>&1 || true
+          pulled=false
+          for attempt in 1 2 3; do
+            if docker pull -q ubuntu:22.04; then pulled=true; break; fi
+            sleep 20
+          done
+          if [ "${pulled}" = false ]; then
+            docker pull -q mirror.gcr.io/library/ubuntu:22.04
+            docker tag mirror.gcr.io/library/ubuntu:22.04 ubuntu:22.04
+          fi
+
       - name: Build the package
         run: script/build-linux-docker local
 
