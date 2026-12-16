@@ -59,6 +59,14 @@ jobs:
       - name: Build the package
         run: script/build-linux-docker local
 
+      # Kept before publishing, so a failed publish can be retried from it.
+      - name: Keep the package with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: yonder-deb
+          path: target/release/yonder_*_amd64.deb
+          retention-days: 7
+
       - name: Publish to the apt repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -73,10 +81,3 @@ jobs:
           chmod 0700 "${YONDER_APT_GNUPGHOME}"
           printf '%s\n' "${APT_SIGNING_KEY}" | gpg --homedir "${YONDER_APT_GNUPGHOME}" --batch --import
           script/publish-apt
-
-      - name: Keep the package with the run
-        uses: actions/upload-artifact@v4
-        with:
-          name: yonder-deb
-          path: target/release/yonder_*_amd64.deb
-          retention-days: 7

@@ -92,7 +92,12 @@ cp "site/apt/${keyring_name}" "${out}/"
 
 # A flat repository's Filename is relative to the URI in sources.list
 # (.../releases/download), so it names the release folder too.
-control="$(tar -xOf "${deb}" control.tar.xz | tar -xOf - ./control | sed -e '/^[[:space:]]*$/d')"
+# dpkg-deb on Linux; a Mac's bsdtar reads the .deb's ar archive itself.
+if command -v dpkg-deb >/dev/null; then
+  control="$(dpkg-deb --info "${deb}" control | sed -e '/^[[:space:]]*$/d')"
+else
+  control="$(tar -xOf "${deb}" control.tar.xz | tar -xOf - ./control | sed -e '/^[[:space:]]*$/d')"
+fi
 {
   printf '%s\n' "${control}"
   echo "Filename: ${tag}/${deb_name}"
