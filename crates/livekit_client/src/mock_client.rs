@@ -43,3 +43,33 @@ pub(crate) fn play_remote_video_track(
 ) -> impl futures::Stream<Item = RemoteVideoFrame> + use<> {
     futures::stream::pending()
 }
+
+
+/// Voice calls need the real WebRTC stack, which tests don't load.
+pub struct RealtimeVoice;
+
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    Open,
+    Message(String),
+    Closed,
+}
+
+impl RealtimeVoice {
+    pub async fn start(
+        _events: futures::channel::mpsc::UnboundedSender<VoiceEvent>,
+        _cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<(Self, String)> {
+        anyhow::bail!("Voice calls aren't available in tests")
+    }
+
+    pub async fn accept(&self, _answer: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn send(&self, _event: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn play_into_call(&self, _samples: impl IntoIterator<Item = i16>) {}
+}

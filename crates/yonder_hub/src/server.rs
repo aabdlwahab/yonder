@@ -31,13 +31,14 @@ use settings::Settings as _;
 use crate::dispatch::{
     self, Action, CallEnd, Consent, Dispatch, Record, ToolResult, ToolStep, VoiceCall,
 };
+use crate::explain::{self, Explainer};
 use crate::headless::AgentCliAppState;
 use crate::machines::Machines;
 use crate::push::{Push, Subscription};
 use crate::registry::Registry;
 use crate::relay::{
-    AgentKey, ClientId, Endpoint, Notice, NoticeKind, Output, Relay, error_response,
-    result_response,
+    AgentKey, ClientId, Endpoint, ExplanationSource, Notice, NoticeKind, Output, Relay,
+    error_response, result_response,
 };
 use gpui::http_client::{AsyncBody, Method, Request as HttpRequest};
 
@@ -93,6 +94,23 @@ pub(crate) enum WebRequest {
         session: String,
         text: String,
     },
+    /// شعبنهالي: explain a thread's latest output.
+    Explain {
+        session: String,
+        depth: explain::Depth,
+    },
+    /// A follow-up question in an explanation.
+    ExplainAsk {
+        conversation: String,
+        text: String,
+    },
+    /// Send or drop a message شعبنهالي prepared for the thread.
+    Proposal {
+        conversation: String,
+        proposal: String,
+        send: bool,
+        text: Option<String>,
+    },
 }
 
 struct RunningAgent {
@@ -108,11 +126,15 @@ struct Hub {
     clients: HashMap<ClientId, mpsc::UnboundedSender<String>>,
     agents: HashMap<AgentKey, RunningAgent>,
     dispatch: Option<Dispatch>,
+    explainer: Option<Explainer>,
     next_generation: u64,
     events: mpsc::UnboundedSender<Event>,
     /// Messages from Dispatch per thread, sent one turn at a time. A thread
     /// is in here while its messages are being delivered.
     outbox: HashMap<String, VecDeque<ThreadMessage>>,
+    /// Voice calls apps started over their hub connection, ended when the
+    /// app hangs up or goes away.
+    voice_calls: HashMap<ClientId, oneshot::Sender<()>>,
     /// Ids for Dispatch's own connections, counting down so they never meet
     /// the websocket ids counting up.
     next_internal_client: ClientId,
@@ -132,6 +154,9 @@ pub fn serve(
     cx.spawn(async move |cx| {
         let registry = Registry::open(Registry::default_dir())?;
         let token = registry.token()?;
+        let explainer = dispatch_codex
+            .as_ref()
+            .map(|codex| Explainer::new(codex.clone(), &registry.dispatch_dir()));
         let dispatch = dispatch_codex.map(|codex| Dispatch::new(codex, registry.dispatch_dir()));
         let push = match dispatch_web.load_push() {
             Some(Ok(push)) => Some(Rc::new(push)),
@@ -164,9 +189,11 @@ pub fn serve(
             clients: HashMap::default(),
             agents: HashMap::default(),
             dispatch,
+            explainer,
             next_generation: 0,
             events: events.clone(),
             outbox: HashMap::default(),
+            voice_calls: HashMap::default(),
             next_internal_client: ClientId::MAX,
             push,
         }));
@@ -210,6 +237,9 @@ pub fn serve(
                     Event::ClientGone(client) => {
                         log::info!("client {client} left");
                         state.clients.remove(&client);
+                        if let Some(hangup) = state.voice_calls.remove(&client) {
+                            hangup.send(()).ok();
+                        }
                         state.relay.client_gone(client);
                         Vec::new()
                     }
@@ -263,7 +293,11 @@ pub fn serve(
                         Vec::new()
                     }
                     Event::Voice(call) => {
-                        start_dispatch_voice(hub.clone(), state.dispatch.clone(), call, cx);
+                        if call.explain.is_some() {
+                            start_explain_voice(hub.clone(), state.explainer.clone(), call, cx);
+                        } else {
+                            start_dispatch_voice(hub.clone(), state.dispatch.clone(), call, cx);
+                        }
                         Vec::new()
                     }
                     Event::Web { request, reply } => {
@@ -346,6 +380,65 @@ fn apply(hub: &Rc<RefCell<Hub>>, outputs: Vec<Output>, cx: &mut AsyncApp) {
                 session,
                 prompt,
             } => continue_dispatch(hub.clone(), client, id, session, prompt, cx),
+            Output::VoiceStart {
+                client,
+                id,
+                sdp,
+                explain,
+            } => start_app_voice(hub.clone(), client, id, sdp, explain, cx),
+            Output::VoiceStop { client, id } => {
+                let mut state = hub.borrow_mut();
+                if let Some(hangup) = state.voice_calls.remove(&client) {
+                    hangup.send(()).ok();
+                }
+                if let Some(tx) = state.clients.get(&client) {
+                    tx.unbounded_send(result_response(&id, json!({}))).ok();
+                }
+            }
+            Output::Explain {
+                client,
+                id,
+                source,
+                depth,
+            } => {
+                let response = match start_explain(hub.clone(), source, depth, cx) {
+                    Ok(conversation) => {
+                        result_response(&id, json!({ "conversation": conversation }))
+                    }
+                    Err(error) => error_response(&id, &format!("{error:#}")),
+                };
+                if let Some(tx) = hub.borrow().clients.get(&client) {
+                    tx.unbounded_send(response).ok();
+                }
+            }
+            Output::Proposal {
+                client,
+                id,
+                conversation,
+                proposal,
+                send,
+            } => {
+                let hub = hub.clone();
+                cx.spawn(async move |cx| {
+                    let response = match answer_proposal(
+                        hub.clone(),
+                        conversation,
+                        proposal,
+                        send,
+                        None,
+                        cx.clone(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result_response(&id, result),
+                        Err(error) => error_response(&id, &format!("{error:#}")),
+                    };
+                    if let Some(tx) = hub.borrow().clients.get(&client) {
+                        tx.unbounded_send(response).ok();
+                    }
+                })
+                .detach();
+            }
             Output::Notify(notice) => send_notice(hub, &notice, cx),
             Output::SaveSessions => save = true,
             Output::FinishSwitch {
@@ -355,13 +448,15 @@ fn apply(hub: &Rc<RefCell<Hub>>, outputs: Vec<Output>, cx: &mut AsyncApp) {
                 agent,
                 setup,
                 replay,
+                history_cursor,
             } => {
                 let outputs = {
                     let mut state = hub.borrow_mut();
                     let Hub {
                         relay, registry, ..
                     } = &mut *state;
-                    match relay.finish_switch(&session, agent, setup, |sessions| {
+                    let deferred = history_cursor.map(|cursor| (client, cursor));
+                    match relay.finish_switch(&session, agent, setup, deferred, |sessions| {
                         registry.save_sessions(sessions)
                     }) {
                         Ok(()) => relay.attach_live(client, session, &request, replay),
@@ -486,9 +581,583 @@ fn web_request(
                 return Vec::new();
             }
         }
+        WebRequest::Explain { session, depth } => {
+            match start_explain(hub.clone(), ExplanationSource::Hub(session), depth, cx) {
+                Ok(conversation) => (Ok(json!({ "conversation": conversation })), Vec::new()),
+                Err(error) => (Err(format!("{error:#}")), Vec::new()),
+            }
+        }
+        WebRequest::ExplainAsk { conversation, text } => {
+            match ask_explainer(hub.clone(), conversation, text, cx) {
+                Ok(message) => (Ok(json!({ "messageId": message })), Vec::new()),
+                Err(error) => (Err(format!("{error:#}")), Vec::new()),
+            }
+        }
+        WebRequest::Proposal {
+            conversation,
+            proposal,
+            send,
+            text,
+        } => {
+            let hub = hub.clone();
+            cx.spawn(async move |cx| {
+                let result = answer_proposal(hub, conversation, proposal, send, text, cx.clone())
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                reply.send(result).ok();
+            })
+            .detach();
+            return Vec::new();
+        }
     };
     reply.send(result).ok();
     outputs
+}
+
+/// Opens a شعبنهالي conversation about `session` and starts explaining its
+/// latest turn. Returns the conversation's id at once; the explanation
+/// arrives as the conversation's updates.
+fn start_explain(
+    hub: Rc<RefCell<Hub>>,
+    mut source: ExplanationSource,
+    depth: explain::Depth,
+    cx: &mut AsyncApp,
+) -> Result<String> {
+    let (explainer, timeline) = {
+        let hub = hub.borrow();
+        let explainer = hub
+            .explainer
+            .clone()
+            .context("Dispatch is disabled on this hub")?;
+        let timeline = match &mut source {
+            ExplanationSource::Hub(session) => hub
+                .relay
+                .dispatch_timeline(session, 120)
+                .filter(|timeline| timeline["agent"] != crate::relay::DISPATCH_AGENT)
+                .context("That thread isn't on this hub.")?,
+            ExplanationSource::Local(reply) => {
+                reply.title = crate::relay::tail(&reply.title, 160);
+                reply.agent = crate::relay::tail(&reply.agent, 128);
+                reply.text = crate::relay::tail(reply.text.trim(), 128_000);
+                if reply.text.is_empty() {
+                    bail!("There is no text reply to explain yet.");
+                }
+                json!({
+                    "title": reply.title,
+                    "agent": reply.agent,
+                    "machine": "this Mac",
+                    "entries": [{ "type": "message", "role": "assistant", "text": reply.text }],
+                })
+            }
+        };
+        (explainer, timeline)
+    };
+    let has_reply = timeline["entries"]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|entry| entry["role"] == "assistant"));
+    if !has_reply {
+        bail!("The agent hasn't answered anything yet.");
+    }
+    let title = timeline["title"].as_str().unwrap_or("Untitled thread");
+    let conversation = Conversation::new(hub.clone(), "explain", cx.clone());
+    conversation.titled.set(true);
+    let local_reply = match &source {
+        ExplanationSource::Local(reply) => Some(reply),
+        ExplanationSource::Hub(_) => None,
+    };
+    conversation.update(json!({
+        "sessionUpdate": "session_info_update",
+        "title": format!("{}: {}", explain::NAME, conversation_title(title)),
+        "_meta": { "yonder": { "explains": source.hub_session(), "localReply": local_reply } },
+    }));
+    let id = conversation.id().context("starting the explanation")?;
+    let mut prompt = explain::first_prompt(&timeline);
+    if local_reply.is_some() {
+        prompt.push_str("\nThis is a saved excerpt from a local Yonder reply. It has no earlier messages or tool history. The source chat is on the Mac.");
+    }
+    prompt.push_str("\n");
+    prompt.push_str(depth.instructions());
+    run_explainer(hub, explainer, conversation, source, prompt, Some(depth), cx);
+    Ok(id)
+}
+
+/// Asks a follow-up in a شعبنهالي conversation. Returns the id of the
+/// question's message; the answer arrives as the conversation's updates.
+fn ask_explainer(
+    hub: Rc<RefCell<Hub>>,
+    conversation: String,
+    text: String,
+    cx: &mut AsyncApp,
+) -> Result<String> {
+    let text = text.trim().to_owned();
+    if text.is_empty() || text.len() > explain::MAX_QUESTION_BYTES {
+        bail!("Write a question of at most 4096 bytes.");
+    }
+    let (explainer, source) = {
+        let hub = hub.borrow();
+        let explainer = hub
+            .explainer
+            .clone()
+            .context("Dispatch is disabled on this hub")?;
+        let source = hub
+            .relay
+            .explanation_source(&conversation)
+            .context("That explanation isn't on this hub.")?;
+        (explainer, source)
+    };
+    if explainer.is_busy(&conversation) {
+        bail!("شعبنهالي لسه بيرد. استنى ثانية وجرب تاني.");
+    }
+    let conversation = Conversation::continuing(hub.clone(), conversation, cx.clone());
+    conversation.running();
+    let message = conversation.message("user_message_chunk", &text);
+    run_explainer(hub, explainer, conversation, source, text, None, cx);
+    Ok(message)
+}
+
+fn run_explainer(
+    hub: Rc<RefCell<Hub>>,
+    explainer: Explainer,
+    conversation: Conversation,
+    source: ExplanationSource,
+    prompt: String,
+    depth: Option<explain::Depth>,
+    cx: &mut AsyncApp,
+) {
+    cx.spawn(async move |cx| {
+        let Some(id) = conversation.id() else {
+            return;
+        };
+        let lesson = Rc::new(RefCell::new(explain::Lesson::new(depth)));
+        let tools = explain_tools(hub.clone(), source.clone(), Some(lesson.clone()));
+        // A status row says what شعبنهالي is doing until the answer lands.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let progress_id = format!("progress-{started}");
+        let lesson_id = format!("lesson-{started}-{:08x}", rand::random::<u32>());
+        let publish = |interrupted| {
+            if let Some(scene) = lesson.borrow().snapshot(&lesson_id, interrupted) {
+                let question = scene["summary"].as_str().unwrap_or_default();
+                let mut update = dispatch::step(&lesson_id, "Explained", "in chapters", "other", "completed", None, question);
+                update["_meta"]["yonder"]["scene"] = scene;
+                conversation.update(update);
+            }
+        };
+        let stage = RefCell::new("reading".to_owned());
+        let show = |now: &str| {
+            if *stage.borrow() != now {
+                *stage.borrow_mut() = now.to_owned();
+                conversation.update(progress_update(&progress_id, now, started, false));
+            }
+        };
+        conversation.update(progress_update(&progress_id, "reading", started, false));
+        let record = |record: Record<'_>| match record {
+            Record::Progress(now) => show(now),
+            Record::Tool { name: "show_steps", result: Ok(_), .. } => publish(false),
+            record => {
+                if let Record::Tool {
+                    name: "show_steps",
+                    result: Err(_),
+                    ..
+                } = record
+                {
+                    show("fixing");
+                }
+                record_explanation(&conversation, &source, record)
+            }
+        };
+        let ask = explainer.ask(&id, &prompt, &lesson, &tools, &record);
+        let timeout = cx.background_executor().timer(explain::ASK_TIMEOUT);
+        let result = smol::future::race(ask, async move {
+            timeout.await;
+            Err(anyhow!("شعبنهالي took too long"))
+        })
+        .await;
+        conversation.update(progress_update(&progress_id, &stage.borrow(), started, true));
+        match result {
+            Ok(reply) => {
+                if !reply.text.trim().is_empty() {
+                    conversation.record(Record::Said {
+                        role: "assistant",
+                        text: &reply.text,
+                    });
+                }
+                conversation.finish(None);
+            }
+            Err(error) => {
+                if lesson.borrow().next().is_some() {
+                    publish(true);
+                }
+                log::warn!("شعبنهالي failed: {error:#}");
+                conversation.finish(Some((
+                    &format!("شعبنهالي couldn't answer: {error:#}"),
+                    true,
+                )));
+            }
+        }
+    })
+    .detach();
+}
+
+/// The explainer's tools: reading the thread, showing steps and preparing
+/// messages. None of them acts on the thread.
+fn explain_tools(
+    hub: Rc<RefCell<Hub>>,
+    source: ExplanationSource,
+    lesson: Option<Rc<RefCell<explain::Lesson>>>,
+) -> impl Fn(&str, Value) -> future::LocalBoxFuture<'static, Result<ToolResult>> {
+    move |name: &str, arguments: Value| {
+        let result = match name {
+            "read_thread" => match &source {
+                ExplanationSource::Hub(session) => {
+                    let limit = arguments["limit"].as_u64().unwrap_or(20).clamp(1, 60) as usize;
+                    hub.borrow()
+                        .relay
+                        .dispatch_history(session, limit)
+                        .map(ToolResult::new)
+                        .context("The thread isn't on this hub anymore.")
+                }
+                ExplanationSource::Local(reply) => Ok(ToolResult::new(json!({
+                    "title": reply.title,
+                    "messages": [{ "role": "assistant", "text": reply.text }],
+                    "order": "newest_first",
+                    "note": "This excerpt is the only text shared from the local chat.",
+                }))),
+            },
+            "show_steps" => match &lesson {
+                Some(lesson) => lesson.borrow_mut().submit(arguments).map(ToolResult::new),
+                None => {
+                    let mut chapter = arguments;
+                    if let Some(fields) = chapter.as_object_mut() {
+                        fields.remove("outline");
+                        fields.remove("chapter");
+                    }
+                    explain::validate_explanation(chapter)
+                        .map(|scene| ToolResult::new(json!({ "shown": true, "scene": scene })))
+                }
+            },
+            "propose_message" if source.hub_session().is_none() => {
+                Err(anyhow!("Continue the source chat on the Mac. This explanation has read-only access to the reply."))
+            }
+            "propose_message" => {
+                let text = arguments["text"].as_str().unwrap_or_default().trim();
+                if text.is_empty() || text.chars().count() > explain::MAX_PROPOSAL_CHARS {
+                    Err(anyhow!("Write a message of 1 to 4000 characters."))
+                } else {
+                    Ok(ToolResult::new(json!({
+                        "status": "ready",
+                        "text": text,
+                        "note": "The user sees this message and decides whether to send it. It has not been sent.",
+                    })))
+                }
+            }
+            other => Err(anyhow!("شعبنهالي has no tool named {other}")),
+        };
+        future::ready(result).boxed_local()
+    }
+}
+
+/// Saves what the explainer did: steps carry the diagram, prepared messages
+/// carry their text and whether they went out.
+fn record_explanation(conversation: &Conversation, source: &ExplanationSource, record: Record<'_>) {
+    match record {
+        Record::Tool {
+            call_id,
+            name: "show_steps",
+            result: Ok(data),
+            ..
+        } => {
+            let summary = data["scene"]["summary"].as_str().unwrap_or_default();
+            let mut update =
+                dispatch::step(call_id, "Explained", "in steps", "other", "completed", None, summary);
+            update["_meta"]["yonder"]["scene"] = data["scene"].clone();
+            conversation.update(update);
+        }
+        Record::Tool {
+            call_id,
+            name: "propose_message",
+            result: Ok(data),
+            ..
+        } => {
+            let text = data["text"].as_str().unwrap_or_default();
+            if let Some(session) = source.hub_session() {
+                conversation.update(proposal_update(call_id, session, text, "ready"));
+            }
+        }
+        Record::Tool {
+            call_id,
+            name: "read_thread",
+            result,
+            ..
+        } => {
+            let (status, text) = match result {
+                Ok(_) => ("completed", String::new()),
+                Err(error) => ("failed", error.to_owned()),
+            };
+            conversation.update(dispatch::step(
+                call_id,
+                "Read",
+                "the thread",
+                "read",
+                status,
+                source.hub_session(),
+                &text,
+            ));
+        }
+        // A rejected diagram is for Codex to fix, not for the user to see.
+        Record::Tool {
+            name: "show_steps",
+            result: Err(_),
+            ..
+        } => {}
+        Record::Tool {
+            call_id,
+            name,
+            result: Err(error),
+            ..
+        } => {
+            conversation.update(dispatch::step(
+                call_id,
+                "Retried",
+                name,
+                "other",
+                "failed",
+                None,
+                error,
+            ));
+        }
+        record => conversation.record(record),
+    }
+}
+
+/// The status row while شعبنهالي works: what it is doing, in Egyptian, and
+/// when it started, so the apps can count the seconds.
+fn progress_update(id: &str, stage: &str, started: u64, done: bool) -> Value {
+    let text = match stage {
+        "reading" => "بيقرا آخر رد في الـ thread",
+        "thinking" => "بيفكّر إزاي يشرحها ببساطة",
+        "read_thread" => "بيقرا الرسايل اللي قبل كده",
+        "show_steps" => "بيرسم الشرح",
+        "fixing" => "بيظبط الرسمة",
+        "propose_message" => "بيجهّز رسالة للـ agent",
+        "writing" => "بيكمّل الشرح",
+        _ => "شغّال",
+    };
+    json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": id,
+        "title": text,
+        "kind": "think",
+        "status": if done { "completed" } else { "in_progress" },
+        "_meta": { "yonder": { "progress": {
+            "stage": stage,
+            "text": text,
+            "started": started,
+            "done": done,
+        } } },
+    })
+}
+
+fn proposal_update(call_id: &str, session: &str, text: &str, status: &str) -> Value {
+    let (verb, step_status) = match status {
+        "sent" => ("Sent", "completed"),
+        "dismissed" => ("Dropped", "completed"),
+        "sending" => ("Sending", "in_progress"),
+        _ => ("Prepared", "pending"),
+    };
+    let mut update = dispatch::step(
+        call_id,
+        verb,
+        "a message for the thread",
+        "other",
+        step_status,
+        Some(session),
+        text,
+    );
+    update["_meta"]["yonder"]["proposal"] = json!({ "id": call_id, "text": text, "status": status });
+    update
+}
+
+/// Sends a message شعبنهالي prepared, after the user tapped Send, or drops it.
+async fn answer_proposal(
+    hub: Rc<RefCell<Hub>>,
+    conversation: String,
+    proposal: String,
+    send: bool,
+    edited: Option<String>,
+    cx: AsyncApp,
+) -> Result<Value> {
+    let (session, original) = {
+        let hub = hub.borrow();
+        let session = hub
+            .relay
+            .dispatch_explained(&conversation)
+            .context("That explanation isn't on this hub.")?;
+        let timeline = hub
+            .relay
+            .dispatch_timeline(&conversation, 200)
+            .context("That explanation isn't on this hub.")?;
+        let found = timeline["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["proposal"]["id"] == proposal.as_str())
+            .map(|entry| entry["proposal"].clone())
+            .context("That message isn't in this explanation.")?;
+        if found["status"] != "ready" {
+            bail!("That message was already handled.");
+        }
+        (session, found["text"].as_str().unwrap_or_default().to_owned())
+    };
+    let text = edited
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or(original);
+    if text.chars().count() > explain::MAX_PROPOSAL_CHARS {
+        bail!("Write a message of at most 4000 characters.");
+    }
+    let conversation = Conversation::continuing(hub.clone(), conversation, cx.clone());
+    if !send {
+        conversation.update(proposal_update(&proposal, &session, &text, "dismissed"));
+        return Ok(json!({ "status": "dismissed" }));
+    }
+    conversation.update(proposal_update(&proposal, &session, &text, "sending"));
+    let result = send_to_thread(
+        hub.clone(),
+        session.clone(),
+        format!("{}{text}", dispatch::THREAD_MESSAGE_PREFIX),
+        false,
+        Rc::default(),
+        cx,
+    )
+    .await;
+    match result {
+        Ok(result) => {
+            conversation.update(proposal_update(&proposal, &session, &text, "sent"));
+            Ok(json!({ "status": "sent", "delivery": result.data()["status"] }))
+        }
+        Err(error) => {
+            // Back to ready, so the user can try again.
+            conversation.update(proposal_update(&proposal, &session, &text, "ready"));
+            Err(error)
+        }
+    }
+}
+
+/// A voice call that narrates a شعبنهالي explanation and answers questions
+/// about it. The narration itself isn't saved: it's the steps, read aloud.
+fn start_explain_voice(
+    hub: Rc<RefCell<Hub>>,
+    explainer: Option<Explainer>,
+    mut call: VoiceCall,
+    cx: &mut AsyncApp,
+) {
+    cx.spawn(async move |cx| {
+        let conversation_id = call.explain.clone().unwrap_or_default();
+        let source = hub.borrow().relay.explanation_source(&conversation_id);
+        let result = match (explainer, source) {
+            (Some(explainer), Some(source)) => {
+                let conversation =
+                    Conversation::continuing(hub.clone(), conversation_id.clone(), cx.clone());
+                let tools = explain_tools(hub.clone(), source.clone(), None);
+                // The first thing the voice hears is the phone's "اشرحلي",
+                // however it was transcribed.
+                let heard_start = Cell::new(false);
+                let record = |record: Record<'_>| match record {
+                    Record::Said { role: "user", text }
+                        if heard_start.replace(true) && !is_narration_request(text) =>
+                    {
+                        conversation.record(record)
+                    }
+                    Record::Said { .. } | Record::Progress(_) => {}
+                    // Codex's written answer to a spoken question.
+                    Record::Notes(text) => conversation.record(Record::Said {
+                        role: "assistant",
+                        text,
+                    }),
+                    record => record_explanation(&conversation, &source, record),
+                };
+                explainer
+                    .voice(
+                        &conversation_id,
+                        &mut call,
+                        &tools,
+                        &record,
+                        cx.background_executor(),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+            (None, _) => Err(anyhow!("Dispatch is disabled on this hub")),
+            (_, None) => Err(anyhow!("That explanation isn't on this hub.")),
+        };
+        if let Err(error) = result {
+            log::warn!("شعبنهالي voice failed: {error:#}");
+            call.updates
+                .send(json!({ "type": "error", "message": format!("{error:#}") }))
+                .await
+                .ok();
+        }
+    })
+    .detach();
+}
+
+/// A voice call an app started over its hub connection. Its updates go back
+/// to the app as notifications.
+fn start_app_voice(
+    hub: Rc<RefCell<Hub>>,
+    client: ClientId,
+    id: Value,
+    sdp: String,
+    explain: Option<String>,
+    cx: &mut AsyncApp,
+) {
+    let Some(tx) = hub.borrow().clients.get(&client).cloned() else {
+        return;
+    };
+    let (updates, mut messages) = mpsc::channel::<Value>(32);
+    let (hangup, closed) = oneshot::channel();
+    if let Some(previous) = hub.borrow_mut().voice_calls.insert(client, hangup) {
+        previous.send(()).ok();
+    }
+    tx.unbounded_send(result_response(&id, json!({}))).ok();
+    cx.background_spawn(async move {
+        while let Some(update) = messages.next().await {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "method": dispatch::VOICE_UPDATE,
+                "params": update,
+            });
+            if tx.unbounded_send(line.to_string()).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    let call = VoiceCall {
+        offer: sdp,
+        updates,
+        hangup: closed,
+        explain,
+    };
+    let (explainer, dispatch) = {
+        let hub = hub.borrow();
+        (hub.explainer.clone(), hub.dispatch.clone())
+    };
+    if call.explain.is_some() {
+        start_explain_voice(hub, explainer, call, cx);
+    } else {
+        start_dispatch_voice(hub, dispatch, call, cx);
+    }
+}
+
+/// The phone starts a narration by playing a short "اشرحلي"; that isn't
+/// something the user said.
+fn is_narration_request(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.len() <= 4 && text.contains("اشرح")
 }
 
 /// Tells the phones that asked for it about a thread.
@@ -680,6 +1349,15 @@ fn continue_dispatch(
         };
         (tx.clone(), hub.dispatch.clone())
     };
+    // Follow-ups in an explanation go to شعبنهالي, which keeps its context.
+    if session.starts_with(explain::CONVERSATION_PREFIX) {
+        let response = match ask_explainer(hub, session, prompt, cx) {
+            Ok(message) => result_response(&id, json!({ "messageId": message })),
+            Err(error) => error_response(&id, &format!("{error:#}")),
+        };
+        tx.unbounded_send(response).ok();
+        return;
+    }
     let Some(dispatch) = dispatch else {
         tx.unbounded_send(error_response(&id, "Dispatch is disabled on this hub"))
             .ok();
@@ -785,6 +1463,8 @@ impl Conversation {
         let messages = hub.borrow().relay.dispatch_message_count(&id);
         let kind = if id.starts_with("dispatch-call-") {
             "call"
+        } else if id.starts_with(explain::CONVERSATION_PREFIX) {
+            "explain"
         } else {
             "typed"
         };
@@ -800,6 +1480,10 @@ impl Conversation {
 
     fn handle(&self) -> ConversationId {
         self.id.clone()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.id.borrow().clone()
     }
 
     fn running(&self) {
@@ -838,6 +1522,7 @@ impl Conversation {
                 self.update(update);
             }
             Record::Command(item) => self.update(dispatch::command_update(item)),
+            Record::Progress(_) => {}
         }
     }
 
@@ -848,7 +1533,7 @@ impl Conversation {
         }
         if let Some((text, failed)) = note {
             self.update(json!({
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": "end",
                 "title": text,
                 "kind": "other",
@@ -884,10 +1569,10 @@ impl Conversation {
                         .unwrap_or_default(),
                     rand::random::<u32>(),
                 );
-                let title = if self.kind == "call" {
-                    "Voice call"
-                } else {
-                    "Typed question"
+                let title = match self.kind {
+                    "call" => "Voice call",
+                    "explain" => explain::NAME,
+                    _ => "Typed question",
                 };
                 let outputs = {
                     let relay = &mut self.hub.borrow_mut().relay;

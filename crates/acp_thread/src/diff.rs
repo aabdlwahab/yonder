@@ -1170,7 +1170,10 @@ mod tests {
                 render.fallback.is_none(),
                 "an unrecognized format renders from changes as if patch were omitted"
             );
-            let content = crate::ToolCallContent::DiffPatch { source, render };
+            let content = crate::ToolCallContent::DiffPatch {
+                source,
+                render: render.into(),
+            };
             assert!(
                 content
                     .to_markdown(cx)

@@ -12,6 +12,8 @@ use std::sync::{Arc, atomic::AtomicU64};
 #[cfg(target_os = "linux")]
 mod linux;
 mod playback;
+mod realtime_voice;
+pub use realtime_voice::{RealtimeVoice, VoiceEvent};
 
 use crate::{ConnectionQuality, LocalTrack, Participant, RemoteTrack, RoomEvent, TrackPublication};
 pub use livekit::SessionStats;

@@ -754,6 +754,7 @@ pub struct ThreadView {
     pub agent_id: AgentId,
     pub agent_display_name: SharedString,
     switching_agent: bool,
+    next_agent: Option<AgentId>,
     /// Whether this Claude thread was last asked to connect to Remote Control.
     remote_control_on: bool,
     pub focus_handle: FocusHandle,
@@ -840,6 +841,10 @@ pub struct ThreadView {
     /// Agents tagged into this thread and what they answered.
     pub(crate) guests: Option<Entity<crate::guests::ThreadGuests>>,
     _guest_subscriptions: Vec<Subscription>,
+    /// شعبنهالي: an explanation being started, and why the last one failed.
+    explaining: Option<Task<()>>,
+    explain_depth: &'static str,
+    explain_error: Option<SharedString>,
 }
 impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1288,6 +1293,11 @@ impl ThreadView {
 
         crate::forward::ensure_links_loaded(cx);
         subscriptions.push(cx.observe_global::<crate::forward::ForwardLinks>(|_, cx| cx.notify()));
+        // The شعبنهالي button shows once the hub is connected, which can be
+        // after the thread opened.
+        if let Some(hub) = crate::hub_sync::HubSync::try_global(cx) {
+            subscriptions.push(cx.observe(&hub, |_, _, cx| cx.notify()));
+        }
         subscriptions.push(
             cx.observe_global_in::<crate::forward::PendingForwards>(window, |this, window, cx| {
                 this.take_pending_forwards(window, cx)
@@ -1318,6 +1328,7 @@ impl ThreadView {
             agent_id,
             agent_display_name,
             switching_agent: false,
+            next_agent: None,
             remote_control_on: false,
             workspace,
             entry_view_state,
@@ -1385,6 +1396,9 @@ impl ThreadView {
             thread_search_visible: false,
             guests: None,
             _guest_subscriptions: Vec::new(),
+            explaining: None,
+            explain_depth: "detailed",
+            explain_error: None,
         };
 
         this.sync_reported_activity(cx);
@@ -2304,6 +2318,10 @@ impl ThreadView {
         if is_generating {
             cx.emit(AcpThreadViewEvent::Interacted);
             self.queue_message(message_editor, window, cx);
+            return;
+        }
+        if let Some(agent) = self.next_agent.clone() {
+            self.switch_agent(agent, true, window, cx);
             return;
         }
 
@@ -6834,7 +6852,10 @@ impl ThreadView {
             div()
                 .id("switching-agent")
                 .px_1()
-                .tooltip(Tooltip::text("Switching Agents…"))
+                .tooltip(Tooltip::text(self.next_agent.as_ref().map_or_else(
+                    || SharedString::from("Switching agents…"),
+                    |agent| format!("Connecting to {}…", switch_agent_label(agent)).into(),
+                )))
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
         } else if self.is_loading_contents {
@@ -7846,12 +7867,18 @@ impl ThreadView {
             && registry_id(agent_id.as_ref()) == agent_servers::CLAUDE_AGENT_ID
     }
 
-    pub(crate) fn switch_agent(&self, agent_id: AgentId, window: &Window, cx: &mut App) {
+    pub(crate) fn switch_agent(
+        &self,
+        agent_id: AgentId,
+        send_after_switch: bool,
+        window: &Window,
+        cx: &mut App,
+    ) {
         let conversation = self.server_view.clone();
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| {
             let result = conversation.update(cx, |conversation, cx| {
-                conversation.switch_agent(agent_id, window, cx)
+                conversation.switch_agent(agent_id, send_after_switch, window, cx)
             });
             if let Err(error) = result.and_then(|result| result) {
                 workspace
@@ -7859,6 +7886,11 @@ impl ThreadView {
                     .log_err();
             }
         });
+    }
+
+    pub(super) fn select_next_agent(&mut self, agent: Option<AgentId>, cx: &mut Context<Self>) {
+        self.next_agent = agent;
+        cx.notify();
     }
 
     pub(super) fn set_switching_agent(&mut self, switching: bool, cx: &mut Context<Self>) {
@@ -7903,7 +7935,8 @@ impl ThreadView {
             (left.as_ref() == "codex-acp", left.as_ref())
                 .cmp(&(right.as_ref() == "codex-acp", right.as_ref()))
         });
-        let current = self.agent_id.clone();
+        let current = self.next_agent.as_ref().unwrap_or(&self.agent_id).clone();
+        let active = self.agent_id.clone();
         let title = switch_agent_label(&current);
         let busy = !thread.is_idle_for_retention()
             || !self.message_queue.is_empty()
@@ -7938,7 +7971,7 @@ impl ThreadView {
                             let available = hub_agents.as_ref().is_some_and(|agents| {
                                 agents.iter().any(|agent| agent == id.as_ref())
                             });
-                            if has_hub && !selected && !available {
+                            if has_hub && id != &active && !selected && !available {
                                 let reason = if hub_agents.is_some() {
                                     "Setup needed"
                                 } else {
@@ -7952,11 +7985,14 @@ impl ThreadView {
                                 ContextMenuEntry::new(name)
                                     .toggleable(IconPosition::End, selected)
                                     .disabled(
-                                        selected || is_draft || busy || (has_hub && !available),
+                                        selected
+                                            || is_draft
+                                            || busy
+                                            || (has_hub && !available && id != active),
                                     )
                                     .handler(move |window, cx| {
                                         view.update(cx, |view, cx| {
-                                            view.switch_agent(id.clone(), window, cx)
+                                            view.switch_agent(id.clone(), false, window, cx)
                                         })
                                         .log_err();
                                     }),
@@ -8862,6 +8898,7 @@ impl ThreadView {
                     })
                     .map(|id| switch_agent_label(&AgentId::new(id)));
 
+                let explanation = self.is_explanation(cx);
                 let message_body = v_flex()
                     .w_full()
                     .gap_3()
@@ -8873,14 +8910,27 @@ impl ThreadView {
                                 (!this_is_blank).then(|| {
                                     div()
                                         .id(("assistant-message-chunk", chunk_ix))
-                                        .child(self.render_message_content(
-                                            entry_ix,
-                                            chunk_ix,
-                                            block,
-                                            agent_answer_markdown_style(window, cx),
-                                            window,
-                                            cx,
-                                        ))
+                                        .map(|this| {
+                                            // The editor's Markdown wraps Arabic
+                                            // lines in reverse, so شعبنهالي's
+                                            // answers are drawn as plain lines.
+                                            if explanation {
+                                                this.w_full().text_base().line_height(rems(1.8)).child(
+                                                    explain_ui::rtl_text(explain_ui::plain_text(
+                                                        &block.to_markdown(cx),
+                                                    )),
+                                                )
+                                            } else {
+                                                this.child(self.render_message_content(
+                                                    entry_ix,
+                                                    chunk_ix,
+                                                    block,
+                                                    agent_answer_markdown_style(window, cx),
+                                                    window,
+                                                    cx,
+                                                ))
+                                            }
+                                        })
                                         .into_any_element()
                                 })
                             }
@@ -8946,6 +8996,46 @@ impl ThreadView {
                 }
             }
             AgentThreadEntry::ToolCall(tool_call) => {
+                if let Some(scene) = self
+                    .entry_view_state
+                    .read(cx)
+                    .entry(entry_ix)
+                    .and_then(|entry| entry.explain_scene())
+                {
+                    return div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .child(scene.clone())
+                        .into_any_element();
+                }
+                if let Some(progress) = tool_call
+                    .meta
+                    .as_ref()
+                    .and_then(explain_ui::Progress::from_meta)
+                {
+                    if progress.done {
+                        return div().into_any_element();
+                    }
+                    return div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .child(explain_ui::progress_row(&progress, cx))
+                        .into_any_element();
+                }
+                if let Some(proposal) = tool_call
+                    .meta
+                    .as_ref()
+                    .and_then(explain_ui::Proposal::from_meta)
+                {
+                    return div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .child(self.render_proposal(&proposal, cx))
+                        .into_any_element();
+                }
                 // A canceled tool call that produced visible output is still worth
                 // showing, but one that was canceled before producing anything just
                 // renders as a useless "Canceled" card — hide those entirely.
@@ -9162,6 +9252,9 @@ impl ThreadView {
             v_flex()
                 .w_full()
                 .child(primary)
+                .when(self.can_explain(cx), |this| {
+                    this.child(self.render_explain_button(cx))
+                })
                 .when(!is_assistant, |this| {
                     this.child(self.render_thread_controls(
                         &thread,
@@ -9201,6 +9294,178 @@ impl ThreadView {
         } else {
             primary
         }
+    }
+
+    /// Whether this thread is one of شعبنهالي's explanations.
+    fn is_explanation(&self, cx: &App) -> bool {
+        self.thread
+            .read(cx)
+            .session_id()
+            .to_string()
+            .starts_with(agent_servers::EXPLAIN_CONVERSATION_PREFIX)
+    }
+
+    /// شعبنهالي explains a thread's latest reply while the app is connected
+    /// to the hub. The hub has every thread the app handed it, and says so
+    /// when it doesn't know one.
+    fn can_explain(&self, cx: &App) -> bool {
+        !agent_servers::is_dispatch(&self.agent_id)
+            && self
+                .thread
+                .read(cx)
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, AgentThreadEntry::AssistantMessage(_)))
+            && crate::hub_sync::HubSync::try_global(cx)
+                .is_some_and(|hub| hub.read(cx).credentials().is_some())
+    }
+
+    fn render_explain_button(&self, cx: &Context<Self>) -> AnyElement {
+        h_flex()
+            .px_5()
+            .py_2()
+            .gap_2()
+            .flex_wrap()
+            .child(explain_ui::explain_button(
+                "explain-latest",
+                cx.listener(|this, _, window, cx| this.explain_latest(window, cx)),
+                cx,
+            ))
+            .children([("quick", "Quick"), ("detailed", "Detailed"), ("deep", "Deep dive")]
+                .into_iter().map(|(depth, label)| {
+                    Button::new(depth, label)
+                        .style(if self.explain_depth == depth {
+                            ButtonStyle::Tinted(TintColor::Accent)
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .disabled(self.explaining.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.explain_depth = depth;
+                            cx.notify();
+                        }))
+                }))
+            .when(self.explaining.is_some(), |this| {
+                this.child(
+                    Label::new("بيجهّز الشرح…")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .when_some(self.explain_error.clone(), |this, error| {
+                this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
+            })
+            .into_any_element()
+    }
+
+    /// Starts an explanation of the latest output on the hub, then opens it
+    /// like a Dispatch conversation.
+    fn explain_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explaining.is_some() {
+            return;
+        }
+        let Some(hub) = crate::hub_sync::HubSync::try_global(cx) else {
+            return;
+        };
+        let thread = self.thread.read(cx);
+        let session_id = thread.session_id().clone();
+        let title = thread.title();
+        let local_reply = if self
+            .project
+            .upgrade()
+            .is_some_and(|project| project.read(cx).is_local())
+        {
+            let reply = thread.entries().iter().rev().find_map(|entry| {
+                let AgentThreadEntry::AssistantMessage(message) = entry else {
+                    return None;
+                };
+                let text = message
+                    .chunks
+                    .iter()
+                    .filter_map(|chunk| match chunk {
+                        acp_thread::AssistantMessageChunk::Message { block, .. } => Some(block),
+                        acp_thread::AssistantMessageChunk::Thought { .. } => None,
+                    })
+                    .flat_map(|block| block.markdowns())
+                    .map(|markdown| markdown.read(cx).source())
+                    .filter(|text| !text.trim().is_empty())
+                    .join("\n\n");
+                (!text.is_empty()).then_some(text)
+            });
+            let Some(reply) = reply else {
+                self.explain_error = Some("There is no text reply to explain yet.".into());
+                cx.notify();
+                return;
+            };
+            let start = reply
+                .char_indices()
+                .rev()
+                .nth(127_999)
+                .map_or(0, |(index, _)| index);
+            Some(serde_json::json!({
+                "title": title.as_deref().unwrap_or("Untitled thread"),
+                "agent": self.agent_id.as_ref(),
+                "text": &reply[start..],
+            }))
+        } else {
+            None
+        };
+        let request = hub.read(cx).explain(&session_id, local_reply, self.explain_depth, cx);
+        let workspace = self.workspace.clone();
+        self.explain_error = None;
+        self.explaining = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let conversation = this
+                .update(cx, |this, cx| {
+                    this.explaining = None;
+                    cx.notify();
+                    match result {
+                        Ok(conversation) => Some(conversation),
+                        Err(error) => {
+                            this.explain_error = Some(format!("{error:#}").into());
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            let Some(conversation) = conversation else {
+                return;
+            };
+            let title = SharedString::from(match title {
+                Some(title) => format!("{}: {title}", explain_ui::NAME),
+                None => explain_ui::NAME.to_owned(),
+            });
+            // The agent panel owns this thread view, so it's opened outside
+            // the view's own update.
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    if let Some(panel) = workspace.panel::<crate::AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.open_dispatch_conversation(conversation, Some(title), window, cx)
+                        });
+                    }
+                })
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    /// A message شعبنهالي prepared for its thread, with Send and Not now.
+    fn render_proposal(&self, proposal: &explain_ui::Proposal, cx: &Context<Self>) -> AnyElement {
+        let conversation = self.thread.read(cx).session_id().clone();
+        let proposal_id = proposal.id.clone();
+        explain_ui::proposal_card(
+            proposal,
+            move |send, _window, cx| {
+                if let Some(hub) = crate::hub_sync::HubSync::try_global(cx) {
+                    hub.read(cx)
+                        .answer_proposal(&conversation, &proposal_id, send, cx)
+                        .detach_and_log_err(cx);
+                }
+            },
+            cx,
+        )
     }
 
     fn render_elicitation(

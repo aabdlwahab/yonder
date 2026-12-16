@@ -595,7 +595,7 @@ impl PickerDelegate for ForwardPickerDelegate {
                     .thread_view
                     .update(cx, |view, cx| {
                         if exact {
-                            view.switch_agent(agent, window, cx)
+                            view.switch_agent(agent, false, window, cx)
                         } else {
                             view.fork_conversation(agent, None, false, window, cx)
                         }

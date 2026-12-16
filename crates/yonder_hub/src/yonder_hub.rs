@@ -6,6 +6,7 @@
 mod client;
 mod dispatch;
 mod dispatch_web;
+mod explain;
 mod headless;
 mod machines;
 mod push;

@@ -16,6 +16,9 @@ doctest = false
 [[example]]
 name = "test_app"
 
+[[example]]
+name = "voice_probe"
+
 [features]
 test-support = ["collections/test-support", "gpui/test-support", "livekit_api/test-support", "dep:nanoid", "dep:postage"]
 
@@ -67,7 +70,11 @@ objc2-core-video = { workspace = true, features = ["CVBase", "CVPixelBuffer", "C
 coreaudio-rs = { workspace = true, features = ["core_audio"] }
 
 [dev-dependencies]
+async-tungstenite.workspace = true
 collections = { workspace = true, features = ["test-support"] }
+explain_ui.workspace = true
+serde_json.workspace = true
+smol.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
 livekit_api = { workspace = true, features = ["test-support"] }

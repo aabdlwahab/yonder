@@ -1,10 +1,17 @@
 use std::sync::Arc;
 
+use agent_client_protocol::v2::schema::SessionId;
+use anyhow::{Context as _, Result, ensure};
+use db::{
+    query, sqlez::domain::Domain, sqlez::thread_safe_connection::ThreadSafeConnection,
+    sqlez_macros::sql,
+};
 use gpui::{
     Action, Anchor, App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
     SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
+use serde::{Deserialize, Serialize};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -13,12 +20,12 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    Workspace,
-    item::{Item, ItemEvent},
+    ItemId, SerializableItem, Workspace, WorkspaceDb, WorkspaceId,
+    item::{Item, ItemEvent, TabContentParams},
 };
 
 use crate::{
-    Agent, AgentPanel, AgentThreadSource, ConversationView,
+    Agent, AgentPanel, AgentThreadSource, ConversationView, ThreadId,
     thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
 };
 
@@ -27,6 +34,7 @@ impl Global for ConversationTabs {}
 
 pub fn init(cx: &mut App) {
     cx.set_global(ConversationTabs);
+    workspace::register_serializable_item::<ConversationTab>(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(open_recent_chats);
     })
@@ -55,16 +63,99 @@ pub fn close_all(workspace: &Workspace, window: &mut Window, cx: &mut App) {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedConversationTab {
+    pub thread_id: ThreadId,
+    pub agent: Agent,
+    pub session_id: Option<SessionId>,
+}
+
+impl SavedConversationTab {
+    fn from_conversation(conversation: &ConversationView, cx: &App) -> Self {
+        Self {
+            thread_id: conversation.thread_id,
+            agent: conversation.agent_key().clone(),
+            session_id: conversation.root_session_id.clone().filter(|_| {
+                conversation
+                    .root_thread(cx)
+                    .is_none_or(|thread| !thread.read(cx).is_draft_thread())
+            }),
+        }
+    }
+}
+
+struct ExplanationManager {
+    panel: WeakEntity<AgentPanel>,
+    focus: FocusHandle,
+    _panel_changes: Subscription,
+}
+
+impl ExplanationManager {
+    fn open(panel: Entity<AgentPanel>, window: &mut Window, cx: &mut App) {
+        let Some(workspace) = panel.read(cx).explanation_workspace() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let existing = workspace.items_of_type::<Self>(cx).next();
+            if let Some(tab) = existing {
+                workspace.activate_item(&tab, true, true, window, cx);
+                return;
+            }
+            let tab = cx.new(|cx| Self {
+                panel: panel.downgrade(),
+                focus: cx.focus_handle(),
+                _panel_changes: cx.observe(&panel, |_, _, cx| cx.notify()),
+            });
+            workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
+        });
+    }
+}
+
+impl Focusable for ExplanationManager {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EventEmitter<ItemEvent> for ExplanationManager {}
+
+impl Item for ExplanationManager {
+    type Event = ItemEvent;
+
+    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+        format!("شروحات {}", explain_ui::NAME).into()
+    }
+
+    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::Mic).color(Color::Accent))
+    }
+}
+
+impl Render for ExplanationManager {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .children(self.panel.upgrade().map(|panel| {
+                panel.update(cx, |panel, cx| {
+                    panel.render_explain_list(cx).into_any_element()
+                })
+            }))
+    }
+}
+
 pub(crate) struct ConversationTab {
-    conversation: Entity<ConversationView>,
+    saved: SavedConversationTab,
+    conversation: Option<Entity<ConversationView>>,
     panel: WeakEntity<AgentPanel>,
     focus_handle: FocusHandle,
+    panel_added_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ConversationTab {
-    pub(crate) fn thread_id(&self, cx: &App) -> crate::ThreadId {
-        self.conversation.read(cx).thread_id
+    pub(crate) fn thread_id(&self, _: &App) -> ThreadId {
+        self.saved.thread_id
     }
 
     pub(crate) fn open(
@@ -95,47 +186,109 @@ impl ConversationTab {
                 {
                     return;
                 }
-                let tab = cx.new(|cx| Self::new(conversation.clone(), panel, window, cx));
-                conversation.update(cx, |conversation, cx| {
-                    conversation.set_editor_tab(tab.downgrade());
-                    cx.notify();
+                let saved = SavedConversationTab::from_conversation(conversation.read(cx), cx);
+                let tab = cx.new(|cx| {
+                    let mut tab = Self::new(saved, window, cx);
+                    tab.attach(conversation, panel, window, cx);
+                    tab
                 });
                 workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
             });
         });
     }
 
-    fn new(
-        conversation: Entity<ConversationView>,
-        panel: WeakEntity<AgentPanel>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(saved: SavedConversationTab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let panel_to_activate = panel.clone();
-        let mut subscriptions = vec![
-            cx.observe(&conversation, |_, _, cx| cx.emit(ItemEvent::UpdateTab)),
-            cx.on_focus_in(&focus_handle, window, move |tab, window, cx| {
-                let conversation = tab.conversation.clone();
-                let panel = panel_to_activate.clone();
-                window.defer(cx, move |window, cx| {
-                    panel
-                        .update(cx, |panel, cx| {
-                            panel.activate_conversation_tab(conversation, window, cx)
-                        })
-                        .log_err();
-                });
-            }),
-        ];
+        let mut subscriptions = vec![cx.on_focus_in(&focus_handle, window, |tab, window, cx| {
+            tab.activate_in_panel(window, cx);
+        })];
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             subscriptions.push(cx.observe(&store, |_, _, cx| cx.emit(ItemEvent::UpdateTab)));
         }
         Self {
-            conversation,
-            panel,
+            saved,
+            conversation: None,
+            panel: WeakEntity::new_invalid(),
             focus_handle,
+            panel_added_subscription: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn activate_in_panel(&self, window: &Window, cx: &mut App) {
+        let Some(conversation) = self.conversation.clone() else {
+            return;
+        };
+        let panel = self.panel.clone();
+        window.defer(cx, move |window, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.activate_conversation_tab(conversation, window, cx)
+                })
+                .log_err();
+        });
+    }
+
+    fn attach(
+        &mut self,
+        conversation: Entity<ConversationView>,
+        panel: WeakEntity<AgentPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panel_added_subscription.take();
+        self.panel = panel;
+        self.conversation = Some(conversation.clone());
+        self._subscriptions
+            .push(cx.observe(&conversation, |_, _, cx| cx.emit(ItemEvent::UpdateTab)));
+        if conversation
+            .read(cx)
+            .root_session_id
+            .as_ref()
+            .is_some_and(crate::explain_voice::is_explain)
+        {
+            self._subscriptions
+                .push(
+                    cx.observe_global::<crate::explain_voice::ExplainVoice>(|_, cx| {
+                        cx.emit(ItemEvent::UpdateTab);
+                    }),
+                );
+            self._subscriptions
+                .push(cx.on_release_in(window, |tab, window, cx| {
+                    if let Some(panel) = tab.panel.upgrade()
+                        && let Some(view) = tab.conversation.take()
+                        && view.read(cx).editor_tab().is_none()
+                    {
+                        panel.update(cx, |panel, cx| panel.close_explain_tab(view, window, cx));
+                    }
+                }));
+        }
+        let tab = cx.weak_entity();
+        conversation.update(cx, |conversation, cx| {
+            conversation.set_editor_tab(tab);
+            cx.notify();
+        });
+        if self.focus_handle.is_focused(window) {
+            conversation
+                .read(cx)
+                .activation_focus_handle(cx)
+                .focus(window, cx);
+            self.activate_in_panel(window, cx);
+        }
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
+    }
+
+    fn restore_with_panel(
+        &mut self,
+        panel: Entity<AgentPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conversation = panel.update(cx, |panel, cx| {
+            panel.restore_editor_chat(&self.saved, window, cx)
+        });
+        self.attach(conversation, panel.downgrade(), window, cx);
     }
 
     fn new_chat_menu(&self) -> impl IntoElement {
@@ -172,18 +325,59 @@ impl Item for ConversationTab {
     type Event = ItemEvent;
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        let conversation = self.conversation.read(cx);
         ThreadMetadataStore::try_global(cx)
             .and_then(|store| {
                 store
                     .read(cx)
-                    .entry(conversation.thread_id)
+                    .entry(self.thread_id(cx))
                     .and_then(|entry| entry.title())
             })
-            .unwrap_or_else(|| conversation.title(cx))
+            .or_else(|| {
+                self.conversation
+                    .as_ref()
+                    .map(|conversation| conversation.read(cx).title(cx))
+            })
+            .unwrap_or_else(|| crate::DEFAULT_THREAD_TITLE.into())
     }
 
-    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
+    fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
+        let title = self.tab_content_text(params.detail.unwrap_or_default(), cx);
+        if let Some(view) = self.conversation.as_ref().map(|view| view.read(cx))
+            && view
+                .root_session_id
+                .as_ref()
+                .is_some_and(crate::explain_voice::is_explain)
+        {
+            return h_flex()
+                .gap_1()
+                .child(explain_ui::face(px(18.)))
+                .child(
+                    Label::new(AgentPanel::explain_title(view, cx))
+                        .single_line()
+                        .color(Color::Accent),
+                )
+                .when_some(AgentPanel::explain_voice_status(view, cx), |row, status| {
+                    row.child(
+                        Label::new(AgentPanel::explain_voice_label(status)).size(LabelSize::Small),
+                    )
+                })
+                .into_any_element();
+        }
+        Label::new(title)
+            .single_line()
+            .color(params.text_color())
+            .into_any_element()
+    }
+
+    fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
+        if self.conversation.as_ref().is_some_and(|view| {
+            view.read(cx)
+                .root_session_id
+                .as_ref()
+                .is_some_and(crate::explain_voice::is_explain)
+        }) {
+            return None;
+        }
         Some(Icon::new(IconName::Sparkle).color(Color::Accent))
     }
 
@@ -198,24 +392,168 @@ impl Item for ConversationTab {
     }
 }
 
+impl SerializableItem for ConversationTab {
+    fn serialized_item_kind() -> &'static str {
+        "ConversationTab"
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        workspace::delete_unloaded_items(
+            alive_items,
+            workspace_id,
+            "conversation_tabs",
+            &ConversationTabsDb::global(cx),
+            cx,
+        )
+    }
+
+    fn deserialize(
+        _: Entity<project::Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let db = ConversationTabsDb::global(cx);
+        let metadata = ThreadMetadataStore::try_global(cx);
+        let reload = metadata.as_ref().map(|store| store.read(cx).reload_task());
+        window.spawn(cx, async move |cx| {
+            let data = cx
+                .background_spawn(async move { db.load(item_id, workspace_id) })
+                .await?
+                .context("No saved conversation for this tab")?;
+            let saved: SavedConversationTab = serde_json::from_str(&data)?;
+            if let Some(reload) = reload {
+                reload.await;
+            }
+            cx.update(|window, cx| {
+                ensure!(
+                    !metadata
+                        .as_ref()
+                        .and_then(|store| store.read(cx).entry(saved.thread_id))
+                        .is_some_and(|entry| entry.archived),
+                    "The saved conversation is archived",
+                );
+                let workspace = workspace.upgrade().context("The workspace was closed")?;
+                let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+                Ok(cx.new(|cx| {
+                    let mut tab = Self::new(saved, window, cx);
+                    if let Some(panel) = panel {
+                        tab.restore_with_panel(panel, window, cx);
+                    } else {
+                        // Workspace items can restore before the dock has loaded its agent panel.
+                        tab.panel_added_subscription = Some(cx.subscribe_in(
+                            &workspace,
+                            window,
+                            |tab, _, event: &workspace::Event, window, cx| {
+                                if let workspace::Event::PanelAdded(view) = event
+                                    && let Ok(panel) = view.clone().downcast::<AgentPanel>()
+                                {
+                                    tab.restore_with_panel(panel, window, cx);
+                                }
+                            },
+                        ));
+                    }
+                    tab
+                }))
+            })?
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let db = ConversationTabsDb::global(cx);
+        let saved = self
+            .conversation
+            .as_ref()
+            .map(|view| SavedConversationTab::from_conversation(view.read(cx), cx));
+        let data = serde_json::to_string(saved.as_ref().unwrap_or(&self.saved));
+        Some(cx.background_spawn(async move { db.save(item_id, workspace_id, data?).await }))
+    }
+
+    fn should_serialize(&self, event: &Self::Event) -> bool {
+        matches!(event, ItemEvent::UpdateTab)
+    }
+}
+
+struct ConversationTabsDb(ThreadSafeConnection);
+
+impl Domain for ConversationTabsDb {
+    const NAME: &str = stringify!(ConversationTabsDb);
+    const MIGRATIONS: &[&str] = &[sql!(
+        CREATE TABLE conversation_tabs (
+            workspace_id INTEGER NOT NULL,
+            item_id INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY(workspace_id, item_id),
+            FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
+        ) STRICT;
+    )];
+}
+
+db::static_connection!(ConversationTabsDb, [WorkspaceDb]);
+
+impl ConversationTabsDb {
+    query! {
+        pub async fn save(item_id: ItemId, workspace_id: WorkspaceId, data: String) -> Result<()> {
+            INSERT OR REPLACE INTO conversation_tabs (item_id, workspace_id, data) VALUES (?, ?, ?)
+        }
+    }
+
+    query! {
+        pub fn load(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT data FROM conversation_tabs WHERE item_id = ? AND workspace_id = ?
+        }
+    }
+}
+
 impl Focusable for ConversationTab {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.conversation.read(cx).activation_focus_handle(cx)
+        self.conversation.as_ref().map_or_else(
+            || self.focus_handle.clone(),
+            |conversation| conversation.read(cx).activation_focus_handle(cx),
+        )
     }
 }
 
 impl Render for ConversationTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let agents_enabled = agent_settings::AgentSettings::get_global(cx).enabled(cx);
-        let conversation = self.conversation.read(cx);
-        let thread_title = conversation
+        let Some(conversation) = self.conversation.as_ref() else {
+            let label = if agents_enabled {
+                "Restoring chat…"
+            } else {
+                "Agents are disabled in settings."
+            };
+            return v_flex()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .items_center()
+                .justify_center()
+                .child(Label::new(label).color(Color::Muted))
+                .into_any_element();
+        };
+        let conversation_view = conversation.read(cx);
+        let thread_title = conversation_view
             .active_thread()
             .map(|thread| thread.read(cx).title_editor.clone());
-        let agent_icon = conversation
+        let agent_icon = conversation_view
             .agent_key()
             .icon()
             .unwrap_or(IconName::ZedAgent);
-        let agent_name = conversation.editor_agent_name(cx);
+        let agent_name = conversation_view.editor_agent_name(cx);
         let font_settings = ThemeSettings::get_global(cx);
 
         WithRemSize::new(font_settings.agent_ui_font_size(cx))
@@ -249,6 +587,35 @@ impl Render for ConversationTab {
                                     Some(title) => this.child(title),
                                     None => this.child(Label::new(self.tab_content_text(0, cx))),
                                 }))
+                                .child(
+                                    h_flex()
+                                        .id("open-explanation-manager")
+                                        .debug_selector(|| "open-explanation-manager".into())
+                                        .flex_none()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(cx.theme().colors().element_background)
+                                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                        .cursor_pointer()
+                                        .child(explain_ui::face(px(18.)))
+                                        .child(
+                                            Label::new(explain_ui::NAME)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Accent),
+                                        )
+                                        .on_click({
+                                            let panel = self.panel.clone();
+                                            move |_, window, cx| {
+                                                if let Some(panel) = panel.upgrade() {
+                                                    window.defer(cx, move |window, cx| {
+                                                        ExplanationManager::open(panel, window, cx);
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
                                 .child(self.new_chat_menu())
                                 .child(
                                     Button::new("split-chat-editor", "Split right")
@@ -264,7 +631,7 @@ impl Render for ConversationTab {
                                         }),
                                 ),
                         )
-                        .child(div().min_h_0().flex_1().child(self.conversation.clone()))
+                        .child(div().min_h_0().flex_1().child(conversation.clone()))
                     })
                     .when(!agents_enabled, |this| {
                         this.items_center().justify_center().child(
@@ -272,6 +639,7 @@ impl Render for ConversationTab {
                         )
                     }),
             )
+            .into_any_element()
     }
 }
 

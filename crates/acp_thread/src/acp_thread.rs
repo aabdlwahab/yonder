@@ -331,7 +331,7 @@ pub fn subagent_session_info_from_meta(meta: &Option<acp_v2::Meta>) -> Option<Su
         .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UserMessage {
     pub identity: MessageIdentity,
     pub meta: Option<acp_v2::Meta>,
@@ -371,7 +371,7 @@ impl UserMessage {
 /// A message between this session and another, such as a parent and its subagent. The
 /// session that sent it is the outgoing view; the session that received it is the incoming
 /// view. Either participant may be unknown.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SessionMessage {
     pub identity: MessageIdentity,
     pub sender_session_id: Option<acp_v2::SessionId>,
@@ -428,7 +428,7 @@ impl SessionMessage {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AssistantMessage {
     pub chunks: Vec<AssistantMessageChunk>,
     pub indented: bool,
@@ -447,7 +447,7 @@ impl AssistantMessage {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AssistantMessageChunk {
     Message {
         identity: MessageIdentity,
@@ -561,7 +561,7 @@ impl MessageLocation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum AgentThreadEntry {
     UserMessage(UserMessage),
     AssistantMessage(AssistantMessage),
@@ -960,7 +960,7 @@ impl From<acp_v2::CompactionStatus> for ContextCompactionStatus {
 /// A point in the thread where the conversation history was compacted to free
 /// up room in the model's context window. The summary can be expanded to inspect
 /// what the model retained.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ContextCompaction {
     pub id: ContextCompactionId,
     pub status: ContextCompactionStatus,
@@ -1177,7 +1177,7 @@ impl From<acp_v2::ToolCallLocation> for ToolCallLocation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ToolCall {
     pub id: acp_v2::ToolCallId,
     pub label: Entity<Markdown>,
@@ -2169,7 +2169,7 @@ fn elicitation_status_for_response(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MessageContent {
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
@@ -2203,7 +2203,7 @@ impl PartialEq for MessageContent {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct RenderedMessageBlock {
     render: RenderBlock,
     source_index: Option<usize>,
@@ -3180,7 +3180,7 @@ fn text_resource_render_mode(mime_type: Option<&str>) -> TextResourceRenderMode 
     TextResourceRenderMode::CodeBlock(language)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ToolCallContent {
     ContentBlock {
         block: ContentBlock,
@@ -3197,7 +3197,7 @@ pub enum ToolCallContent {
     },
     DiffPatch {
         source: acp_v2::Diff,
-        render: DiffPatch,
+        render: Rc<DiffPatch>,
     },
     SessionReference(acp_v2::SessionReference),
     Other {
@@ -3321,7 +3321,7 @@ impl ToolCallContent {
                 Self::Terminal { terminal, meta }
             }
             PreparedToolCallContent::DiffPatch(source) => Self::DiffPatch {
-                render: DiffPatch::new(&source, language_registry, cx),
+                render: Rc::new(DiffPatch::new(&source, language_registry, cx)),
                 source,
             },
             PreparedToolCallContent::SessionReference(reference) => {
@@ -3380,7 +3380,7 @@ impl ToolCallContent {
                             old.operation != new.operation || old.file_type != new.file_type
                         })
                 {
-                    *render = DiffPatch::new(&new_source, language_registry, cx);
+                    *render = Rc::new(DiffPatch::new(&new_source, language_registry, cx));
                 }
                 *source = new_source;
             }
@@ -3480,7 +3480,7 @@ enum PlanIdentity {
     Keyed(acp_v2::PlanId),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub content: PlanContent,
     pub meta: Option<acp_v2::Meta>,
@@ -3490,7 +3490,7 @@ pub struct Plan {
     last_changed: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum PlanContent {
     Items(Vec<PlanEntry>),
     Markdown {
@@ -3638,7 +3638,7 @@ fn replace_plan_entries(
     changed
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PlanEntry {
     pub source: acp_v2::PlanEntry,
     pub content: Entity<Markdown>,
@@ -4309,6 +4309,36 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[AgentThreadEntry] {
         &self.entries
+    }
+
+    pub fn inherit_hub_transcript(&mut self, previous: &Self, cx: &mut Context<Self>) {
+        self.entries.clone_from(&previous.entries);
+        self.subagents.clone_from(&previous.subagents);
+        self.elicitations.elicitations = previous
+            .elicitations
+            .elicitations()
+            .iter()
+            .map(|elicitation| Elicitation {
+                id: elicitation.id.clone(),
+                request: elicitation.request.clone(),
+                status: match elicitation.status {
+                    ElicitationStatus::Accepted => ElicitationStatus::Accepted,
+                    ElicitationStatus::Declined => ElicitationStatus::Declined,
+                    ElicitationStatus::Completed => ElicitationStatus::Completed,
+                    ElicitationStatus::Pending { .. } | ElicitationStatus::Canceled => {
+                        ElicitationStatus::Canceled
+                    }
+                },
+            })
+            .collect();
+        self.notices.clone_from(&previous.notices);
+        self.next_notice_id = previous.next_notice_id;
+        self.action_log = previous.action_log.clone();
+        self.plans.clone_from(&previous.plans);
+        self.visible_plan.clone_from(&previous.visible_plan);
+        self.plan_change_count = previous.plan_change_count;
+        self.turn_id = previous.turn_id;
+        self.invalidate_replayed_subagent_state(cx);
     }
 
     pub fn notices(&self) -> &[(usize, acp_v2::Notice)] {

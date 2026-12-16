@@ -1969,6 +1969,7 @@ impl ConversationView {
     fn switch_agent(
         &mut self,
         target: AgentId,
+        send_after_switch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -1988,21 +1989,21 @@ impl ConversationView {
             "Wait for the current reply and queued messages before switching agents"
         );
         let source_id = source.connection().agent_id();
-        anyhow::ensure!(
-            source_id != target,
-            "This agent is already replying in this chat"
-        );
         let hub = crate::hub_sync::HubSync::try_global(cx);
         let hub_backed = hub
             .as_ref()
             .is_some_and(|hub| hub.read(cx).route(self.project.read(cx), cx).is_some());
+        let deferred_switch = hub_backed
+            && hub
+                .as_ref()
+                .is_some_and(|hub| hub.read(cx).supports_deferred_agent_switch());
         if hub_backed {
             let agents = hub
                 .as_ref()
                 .and_then(|hub| hub.read(cx).thread_agents())
                 .context("Update the Yonder hub to switch agents in an open chat")?;
             anyhow::ensure!(
-                agents.iter().any(|agent| agent == target.as_ref()),
+                source_id == target || agents.iter().any(|agent| agent == target.as_ref()),
                 "Set up {} on the hub in Agent Accounts first",
                 target
             );
@@ -2014,7 +2015,17 @@ impl ConversationView {
                 "Switching between Claude and Codex in one chat requires a Yonder hub"
             );
         }
+        if deferred_switch && !send_after_switch {
+            let pending = (source_id != target).then_some(target);
+            view.update(cx, |view, cx| view.select_next_agent(pending, cx));
+            return Ok(());
+        }
+        anyhow::ensure!(
+            source_id != target,
+            "This agent is already replying in this chat"
+        );
         let session_id = source.session_id().clone();
+        let current_connection = source.connection().clone();
         let submission = source.latest_submission_id();
         let entry_count = source.entries().len();
         let work_dirs = source
@@ -2022,6 +2033,12 @@ impl ConversationView {
             .cloned()
             .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
         let title = source.title();
+        let draft_to_send = send_after_switch.then(|| {
+            view.read(cx)
+                .message_editor
+                .read(cx)
+                .draft_content_blocks_snapshot(cx)
+        });
         let target_agent = Agent::from(target.clone());
         let workspace = self.workspace.clone();
         let project = self.project.clone();
@@ -2030,8 +2047,17 @@ impl ConversationView {
             store.request_connection(target_agent.clone(), server.clone(), cx)
         });
         let connect = entry.read(cx).wait_for_connection();
+        let history_cursor = if deferred_switch {
+            let source = current_connection
+                .downcast::<agent_servers::AcpV2Connection>()
+                .context("The current chat does not support hub agent switching")?;
+            Some(source.hub_history_cursor(&session_id, cx))
+        } else {
+            None
+        };
 
         view.update(cx, |view, cx| view.set_switching_agent(true, cx));
+        let started = Instant::now();
         self.switch_agent_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result: Result<()> = async {
                 let connection = connect
@@ -2042,18 +2068,29 @@ impl ConversationView {
                     connection.supports_load_session(),
                     "This adapter cannot load saved sessions"
                 );
-                let resumed = if hub_backed {
-                    let destination = connection
-                        .clone()
-                        .downcast::<agent_servers::AcpV2Connection>()
-                        .context("The destination does not support hub agent switching")?;
+                let history_cursor = match history_cursor {
+                    Some(cursor) => Some(cursor.await?),
+                    None => None,
+                };
+                let destination = if hub_backed {
+                    Some(
+                        connection
+                            .clone()
+                            .downcast::<agent_servers::AcpV2Connection>()
+                            .context("The destination does not support hub agent switching")?,
+                    )
+                } else {
+                    None
+                };
+                let resumed = if let Some(destination) = &destination {
                     cx.update(|_, cx| {
-                        destination.switch_hub_agent(
+                        destination.clone().switch_hub_agent(
                             session_id.clone(),
                             source_id,
                             project,
                             work_dirs,
                             title,
+                            history_cursor,
                             cx,
                         )
                     })?
@@ -2106,6 +2143,23 @@ impl ConversationView {
                             .message_editor
                             .read(cx)
                             .draft_content_blocks_snapshot(cx);
+                        let should_send = draft_to_send
+                            .as_ref()
+                            .is_some_and(|requested| !requested.is_empty() && requested == &draft);
+                        if history_cursor.is_some() && let Some(destination) = &destination {
+                            anyhow::ensure!(
+                                resumed.read(cx).entries().is_empty(),
+                                "The new agent already received a message. Reopen the chat to see it."
+                            );
+                            let scroll_position = current_view.list_state.logical_scroll_top();
+                            thread.update(cx, |previous, cx| {
+                                resumed.update(cx, |resumed, cx| {
+                                    resumed.inherit_hub_transcript(previous, cx);
+                                    resumed.set_ui_scroll_position(Some(scroll_position));
+                                });
+                            });
+                            destination.confirm_hub_transcript(&resumed, cx)?;
+                        }
                         if !draft.is_empty() {
                             resumed
                                 .update(cx, |thread, cx| thread.set_draft_prompt(Some(draft), cx));
@@ -2119,6 +2173,14 @@ impl ConversationView {
                         }
                         this.agent = server;
                         this.connection_key = target_agent;
+                        if !should_send
+                            && history_cursor.is_some()
+                            && let Some(destination) = &destination
+                        {
+                            destination
+                                .release_hub_switch(&session_id, cx)
+                                .detach_and_log_err(cx);
+                        }
                         let subscription = Self::subscribe_to_connection_entry(&entry, cx);
                         this.install_loaded_session(
                             resumed.clone(),
@@ -2129,6 +2191,10 @@ impl ConversationView {
                             window,
                             cx,
                         );
+                        if should_send && let Some(view) = this.root_thread_view() {
+                            view.update(cx, |view, cx| view.send(window, cx));
+                        }
+                        log::debug!("Yonder agent switch completed in {:?}", started.elapsed());
                         Ok(())
                     })
                     .and_then(|result| result);
@@ -2136,10 +2202,18 @@ impl ConversationView {
                 if installed.is_err() && !hub_backed && connection.supports_close_session() {
                     cx.update(|_, cx| {
                         let resumed_id = resumed.read(cx).session_id().clone();
-                        connection.close_session(&resumed_id, cx)
+                        connection.clone().close_session(&resumed_id, cx)
                     })?
                     .await
                     .log_err();
+                }
+                if installed.is_err()
+                    && history_cursor.is_some()
+                    && let Some(destination) = &destination
+                {
+                    cx.update(|_, cx| destination.release_hub_switch(&session_id, cx))?
+                        .await
+                        .log_err();
                 }
                 installed
             }

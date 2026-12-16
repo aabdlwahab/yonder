@@ -178,6 +178,7 @@ members = [
     "crates/proto",
     "crates/proxy_handshake",
     "crates/recent_projects",
+    "crates/explain_ui",
     "crates/fleet_panel",
     "crates/refineable",
     "crates/refineable/derive_refineable",
@@ -250,6 +251,7 @@ members = [
     "crates/x_ai_subscribed",
     "crates/yonder_headless",
     "crates/yonder_hub",
+    "crates/yonder_visuals",
     "crates/zed",
     "crates/zed_actions",
     "crates/zed_credentials_provider",
@@ -458,6 +460,7 @@ prompt_store = { path = "crates/prompt_store" }
 proto = { path = "crates/proto" }
 proxy_handshake = { path = "crates/proxy_handshake" }
 recent_projects = { path = "crates/recent_projects" }
+explain_ui = { path = "crates/explain_ui" }
 fleet_panel = { path = "crates/fleet_panel" }
 refineable = { path = "crates/refineable" }
 release_channel = { path = "crates/release_channel" }
@@ -527,6 +530,7 @@ x_ai = { path = "crates/x_ai" }
 x_ai_subscribed = { path = "crates/x_ai_subscribed" }
 yonder_headless = { path = "crates/yonder_headless" }
 yonder_hub = { path = "crates/yonder_hub" }
+yonder_visuals = { path = "crates/yonder_visuals" }
 zed_actions = { path = "crates/zed_actions" }
 zed_credentials_provider = { path = "crates/zed_credentials_provider" }
 zed_env_vars = { path = "crates/zed_env_vars" }
