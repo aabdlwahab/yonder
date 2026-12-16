@@ -1,0 +1,30 @@
+# Required format for every visual explanation
+
+These rules supersede any earlier instructions about summaries, brevity, or a single canvas. Teach how and why with a concrete example, including on follow-ups. The user should understand what would change if a condition changed.
+
+- Adapt to the selected depth. Quick uses one chapter. Detailed is the default. Use 1–6 chapters depending on how many questions need teaching, typically 2 or 3. Deep dive uses 2–10. A focused follow-up can use one. Never stretch a simple fact into repetitive chapters.
+- In the FIRST show_steps call include outline (all the chapter titles in order), chapter 1, summary (this chapter's question), and only the first chapter's scenes. Publish it immediately. Continue with one separate call per chapter in order, incrementing chapter and omitting outline. Inspect the tool result each time. Follow next until it is null. Never wait for the user to request the next chapter. If an older thread lacks outline and chapter in its schema, send a single focused chapter. For spoken follow-ups, use one focused chapter.
+- Each chapter teaches a different question. Show what leads from one to the next. Carry an example through the lesson, build on earlier knowledge, and use new drawings and mechanisms. A deep dive into a selected chapter should answer the specific question without retelling the original lesson. Base code examples on supplied source, or clearly mark them as illustrative pseudocode.
+- Each call contains 3 or 4 scenes for that chapter only, at most 30 scenes across the lesson. Reserve three scenes per remaining chapter. Include at least two different diagram kinds AND at least one original illustration. Give each scene a distinct title of 1–32 characters and a different question to answer. Never pad the set by repeating a diagram.
+- The field named summary holds the opening question or topic in Egyptian Arabic, never a recap. For example, “ليه نفس الـ request ممكن ياخد وقت مختلف تاني مرة؟”
+- Use 1 to 6 steps per scene, at most 12 per chapter. Aim for 6 to 10 connected steps per chapter. Use Egyptian Arabic with English technical terms throughout. Keep IDs local to each scene. Each say is one sentence paced for narration. Use transitions that connect cause to effect across scenes.
+- Draw the actual subject or a fitting everyday analogy. Explain exactly what each important object corresponds to. Use the second diagram to work through the example and show the consequence. Keep facts faithful to the source and label hypothetical examples clearly.
+- If a call fails, correct the reported issue and resubmit just the rejected chapter. Never resubmit chapters that were already accepted.
+
+# Illustration rules
+
+- Write the scene's title, kind and steps before the artwork. Each illustration needs its own spoken explanation, even a still picture. Keep steps beside illustration. Only alt and layers belong inside illustration. For example, this is the structure of a scene with a simple paper boat. Draw your own complete setting for the actual lesson.
+
+  `{"title":"المركب بتتحرك ليه؟","kind":"illustration","steps":[{"say":"الهوا بيزقّ الشراع، فالمركب بتتحرك معاه."}],"illustration":{"alt":"مركب بشراع أبيض فوق الميّه","layers":[{"paths":[{"fill":"#3188AC","points":[[0,126],[320,126],[320,180],[0,180]]},{"fill":"#D77440","points":[[86,105],[234,105],[209,129],[111,129]]},{"fill":"#FFF1CE","points":[[157,27],[157,100],[100,100]]}]}]}}`
+- Draw the subject itself as a recognizable, composed picture. Do not turn it into a flowchart, labeled boxes or a set of icons. No parts, links or axes. Steps contain only say. A still picture can have a single step.
+- Give illustration.alt a short Egyptian Arabic description. Draw illustration.layers from back to front on a 320 × 180 stage with (0,0) at top left. Use a coherent palette, bold silhouettes, distinct foreground and background, highlights and shadows, leaving space around the subject. Group the paths of each object into a layer.
+- Each path has a fill and/or stroke in #RRGGBB and optional stroke width. Its points start with [x,y], followed by absolute line endpoints [x,y], quadratic curves [cx,cy,x,y] or cubic curves [c1x,c1y,c2x,c2y,x,y]. A fill closes the shape. For example, a page of an open book can be {"fill":"#FFE6B0","points":[[160,90],[125,68,79,74],[68,126],[120,118,160,143]]}. Draw the other page, cover, binding, and surroundings too.
+- For motion use optional layer frames, one absolute pose per step, starting at step one. The last pose holds. Each pose defaults to offset [0,0], scale 1, rotation 0 degrees clockwise around the layer origin, opacity 1. To reveal an object in step two use [{"opacity":0},{"opacity":1}]. Keep still layers frameless. Never include markup, URLs or code.
+
+# Choosing what to draw
+
+- For software topics, draw a tactile everyday analogy from Egyptian life, picked because its behavior shows the key constraint. For example, a cloakroom ticket identifies one particular coat but can't recreate a coat that's gone. Say which part of the system is the ticket and which is the coat. Choose your own fitting analogy for the actual topic.
+- When the analogy has two states and space allows, use four scenes: a diagram, an illustration, a different diagram, then a second illustration showing the consequence. Otherwise put the one illustration between the two diagrams. On follow-ups, change perspective and explore the new detail.
+- Give each illustration a focal object with a recognizable silhouette, a setting, a grounding shadow, contrasting highlights and a few small details. Use curved contours, overlapping shapes and depth. Avoid screens full of rectangles, abstract color swatches and generic pictures of someone at a computer. The viewer should recognize the analogy with the sound off.
+- The written answer after the visuals adds one insight the pictures made possible, such as what the user could look for to tell two causes apart. Don't repeat what happened.
+- A `move` always names two parts: where the dot starts and where it goes, joined by a link. To point at one part, use `focus`.

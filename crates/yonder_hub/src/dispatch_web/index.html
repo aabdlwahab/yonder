@@ -112,13 +112,16 @@
     </div>
 
     <section id="thread" class="thread" aria-labelledby="thread-title">
-      <button id="back" type="button" class="back">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
-        Threads
-      </button>
-      <h2 id="thread-title" tabindex="-1"></h2>
-      <div id="thread-meta" class="tags"></div>
-      <div id="messages" class="messages" role="log" aria-label="Recent messages"></div>
+      <header class="thread-header">
+        <button id="back" type="button" class="back" aria-label="Back to threads">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="thread-heading">
+          <h2 id="thread-title" tabindex="-1"></h2>
+          <div id="thread-meta" class="tags"></div>
+        </div>
+      </header>
+      <div id="messages" class="messages" role="log" aria-label="Conversation messages" tabindex="0"></div>
       <section id="approval" class="decide" aria-labelledby="approval-title" hidden>
         <div class="decide-head">
           <span class="decide-dot" aria-hidden="true"></span>
@@ -176,6 +179,37 @@
       <p id="alerts-note" class="muted small"></p>
     </section>
   </main>
+
+  <section id="explain" class="explain" role="dialog" aria-modal="true" aria-labelledby="explain-title" dir="rtl" lang="ar" hidden>
+    <div class="explain-sheet">
+      <div class="explain-grab" aria-hidden="true"></div>
+      <header class="explain-head">
+        <div class="explain-heading">
+          <h2 id="explain-title" tabindex="-1"><img class="face" src="/dispatch/shaabenhali.png" alt="" width="28" height="28"><span>شعبنهالي</span></h2>
+          <p id="explain-thread" class="explain-thread" dir="auto"></p>
+        </div>
+        <button id="explain-close" type="button" class="explain-close" aria-label="اقفل الشرح">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div id="explain-body" class="explain-body" role="log" aria-label="الشرح" tabindex="0"></div>
+      <div id="explain-chips" class="explain-chips" aria-label="أسئلة سريعة">
+        <button type="button" class="chip-button">أبسط من كده</button>
+        <button type="button" class="chip-button">اديني مثال</button>
+        <button type="button" class="chip-button">ارسمها تاني</button>
+        <button type="button" class="chip-button">إيه المطلوب مني؟</button>
+      </div>
+      <form id="explain-form" class="reply explain-reply">
+        <label for="explain-text" class="visually-hidden">اسأل شعبنهالي</label>
+        <textarea id="explain-text" rows="1" maxlength="4000" placeholder="اسأل، أو قوله يعمل حاجة في الـ thread…" autocomplete="off" dir="auto"></textarea>
+        <button id="explain-send" type="submit" class="send" aria-label="اسأل">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
+      </form>
+      <p id="explain-note" class="explain-note muted small" role="status"></p>
+    </div>
+  </section>
   <audio id="speaker" autoplay playsinline></audio>
+  <audio id="explain-speaker" autoplay playsinline></audio>
 </body>
 </html>

@@ -17,6 +17,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
+use pulldown_cmark::{
+    Event as MarkdownEvent, Options as MarkdownOptions, Parser, Tag, TagEnd, html,
+};
 use rustls::ServerConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,6 +44,10 @@ const ICON_180: &[u8] = include_bytes!("dispatch_web/icon-180.png");
 const ICON_192: &[u8] = include_bytes!("dispatch_web/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("dispatch_web/icon-512.png");
 const SERVICE_WORKER: &str = include_str!("dispatch_web/sw.js");
+/// The شعبنهالي button's face.
+const EXPLAIN_FACE: &[u8] = include_bytes!("dispatch_web/shaabenhali.png");
+/// "اشرحلي", played into a narration call so the voice starts reading.
+const EXPLAIN_START: &[u8] = include_bytes!("dispatch_web/explain-start.m4a");
 /// Long enough for a reply to wait out a thread that's starting.
 const WEB_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -200,6 +207,12 @@ fn router(state: WebState) -> Router {
         .route("/dispatch/push/test", post(push_test))
         .route("/dispatch/sessions/:id/approval", post(answer_approval))
         .route("/dispatch/sessions/:id/reply", post(reply))
+        .route("/dispatch/sessions/:id/explain", post(explain))
+        .route("/dispatch/conversations/:id/ask", post(explain_ask))
+        .route(
+            "/dispatch/conversations/:id/proposals/:proposal",
+            post(answer_proposal),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -223,6 +236,14 @@ fn router(state: WebState) -> Router {
         .route("/dispatch/icon-180.png", get(|| async { image(ICON_180) }))
         .route("/dispatch/icon-192.png", get(|| async { image(ICON_192) }))
         .route("/dispatch/icon-512.png", get(|| async { image(ICON_512) }))
+        .route(
+            "/dispatch/shaabenhali.png",
+            get(|| async { image(EXPLAIN_FACE) }),
+        )
+        .route(
+            "/dispatch/explain-start.m4a",
+            get(|| async { ([(header::CONTENT_TYPE, "audio/mp4")], EXPLAIN_START).into_response() }),
+        )
         .route("/dispatch/sw.js", get(service_worker))
         .route(
             "/dispatch/pair",
@@ -473,6 +494,66 @@ async fn reply(
     web(&state, WebRequest::Reply { session, text }).await
 }
 
+#[derive(Deserialize)]
+struct ExplainBody {
+    #[serde(default)]
+    depth: crate::explain::Depth,
+}
+
+async fn explain(
+    State(state): State<WebState>,
+    RequestPath(session): RequestPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<ExplainBody>>,
+) -> Response {
+    if !same_origin(&headers, &state) {
+        return forbidden();
+    }
+    let depth = body.map(|body| body.0.depth).unwrap_or_default();
+    web(&state, WebRequest::Explain { session, depth }).await
+}
+
+async fn explain_ask(
+    State(state): State<WebState>,
+    RequestPath(conversation): RequestPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<ReplyBody>,
+) -> Response {
+    if !same_origin(&headers, &state) {
+        return forbidden();
+    }
+    let text = body.text;
+    web(&state, WebRequest::ExplainAsk { conversation, text }).await
+}
+
+#[derive(Deserialize)]
+struct ProposalBody {
+    send: bool,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+async fn answer_proposal(
+    State(state): State<WebState>,
+    RequestPath((conversation, proposal)): RequestPath<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ProposalBody>,
+) -> Response {
+    if !same_origin(&headers, &state) {
+        return forbidden();
+    }
+    web(
+        &state,
+        WebRequest::Proposal {
+            conversation,
+            proposal,
+            send: body.send,
+            text: body.text,
+        },
+    )
+    .await
+}
+
 fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
@@ -510,16 +591,52 @@ async fn history(State(state): State<WebState>, RequestPath(id): RequestPath<Str
     session_data(state, Some(id)).await
 }
 
+fn render_markdown(text: &str) -> String {
+    let options = MarkdownOptions::ENABLE_TABLES
+        | MarkdownOptions::ENABLE_STRIKETHROUGH
+        | MarkdownOptions::ENABLE_TASKLISTS;
+    let mut link_allowed = false;
+    let events = Parser::new_ext(text, options).filter_map(|event| match event {
+        // Only the renderer can produce HTML. Links to remote files retain
+        // their labels, and image descriptions are shown without fetching them.
+        MarkdownEvent::Html(text) | MarkdownEvent::InlineHtml(text) => {
+            Some(MarkdownEvent::Text(text))
+        }
+        MarkdownEvent::Start(Tag::Image { .. }) | MarkdownEvent::End(TagEnd::Image) => None,
+        MarkdownEvent::Start(Tag::Link { ref dest_url, .. }) => {
+            link_allowed = dest_url.parse::<Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some()
+            });
+            link_allowed.then_some(event)
+        }
+        MarkdownEvent::End(TagEnd::Link) if !link_allowed => None,
+        MarkdownEvent::SoftBreak => Some(MarkdownEvent::HardBreak),
+        _ => Some(event),
+    });
+    let mut output = String::new();
+    html::push_html(&mut output, events);
+    output
+}
+
 async fn session_data(state: WebState, id: Option<String>) -> Response {
     let (reply, response) = oneshot::channel();
     if state
         .events
         .unbounded_send(Event::DispatchSessions { id, reply })
         .is_ok()
-        && let Ok(Ok(data)) = timeout(Duration::from_secs(5), response).await
+        && let Ok(Ok(mut data)) = timeout(Duration::from_secs(5), response).await
     {
         if data.is_null() {
             return (StatusCode::NOT_FOUND, "Thread unavailable").into_response();
+        }
+        if let Some(entries) = data.get_mut("entries").and_then(Value::as_array_mut) {
+            for entry in entries {
+                if matches!(entry["role"].as_str(), Some("assistant" | "thought"))
+                    && let Some(text) = entry["text"].as_str()
+                {
+                    entry["html"] = Value::String(render_markdown(text));
+                }
+            }
         }
         return Json(data).into_response();
     }
@@ -556,6 +673,9 @@ async fn call(
 #[derive(Deserialize)]
 struct Offer {
     sdp: String,
+    /// A شعبنهالي conversation to narrate instead of calling Dispatch.
+    #[serde(default)]
+    explain: Option<String>,
 }
 
 async fn voice_socket(mut socket: WebSocket, events: mpsc::UnboundedSender<Event>) {
@@ -564,7 +684,7 @@ async fn voice_socket(mut socket: WebSocket, events: mpsc::UnboundedSender<Event
     else {
         return;
     };
-    let Ok(Offer { sdp }) = serde_json::from_str::<Offer>(&message) else {
+    let Ok(Offer { sdp, explain }) = serde_json::from_str::<Offer>(&message) else {
         send_update(
             &mut socket,
             json!({"type": "error", "message": "Expected a WebRTC offer"}),
@@ -587,6 +707,7 @@ async fn voice_socket(mut socket: WebSocket, events: mpsc::UnboundedSender<Event
             offer: sdp,
             updates,
             hangup: closed,
+            explain,
         }))
         .is_err()
     {
@@ -663,6 +784,29 @@ async fn send_update(socket: &mut WebSocket, update: Value) -> bool {
 mod tests {
     use super::*;
     use hyper::service::Service as _;
+
+    #[test]
+    fn conversation_markdown_formats_blocks_and_escapes_html() {
+        let rendered = render_markdown(concat!(
+            "## Result\n\n1. A **bold** choice\n   - A nested item\n\n",
+            "```sh\nprintf '<file>'\n```\n\n",
+            "| Name | Value |\n| --- | --- |\n| Test | Passed |\n\n",
+            "<b>Literal HTML</b>\n\n",
+            "[Docs](https://example.com/docs) [Local](/project/main.rs) ",
+            "[Embedded](data:text/plain,example) ![Chart](https://example.com/chart.png)",
+        ));
+        assert!(rendered.contains("<h2>Result</h2>"));
+        assert!(rendered.contains("<strong>bold</strong>"));
+        assert!(rendered.contains("<ol>"));
+        assert!(rendered.contains("<li>A nested item</li>"));
+        assert!(rendered.contains("<pre><code class=\"language-sh\">printf '&lt;file&gt;'"));
+        assert!(rendered.contains("<td>Passed</td>"));
+        assert!(rendered.contains("&lt;b&gt;Literal HTML&lt;/b&gt;"));
+        assert!(
+            rendered.contains("<a href=\"https://example.com/docs\">Docs</a> Local Embedded Chart")
+        );
+        assert!(!rendered.contains("<img"));
+    }
 
     #[tokio::test]
     async fn pairing_protects_thread_data_and_voice_signaling() -> Result<()> {

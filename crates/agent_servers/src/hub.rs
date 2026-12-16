@@ -45,6 +45,16 @@ pub const DISPATCH_AGENT_ID: &str = "dispatch";
 pub const DISPATCH_MACHINE: &str = "hub";
 /// Lists Dispatch's saved conversations on the hub's `/hub` endpoint.
 pub const DISPATCH_CONVERSATIONS_METHOD: &str = "_yonder/dispatch/conversations";
+/// Starts a شعبنهالي explanation of a thread's latest output.
+pub const EXPLAIN_METHOD: &str = "_yonder/dispatch/explain";
+/// Sends or drops a message شعبنهالي prepared for its thread.
+pub const PROPOSAL_METHOD: &str = "_yonder/dispatch/proposal";
+/// Starts a voice call over a hub connection; see [`hub_voice`].
+pub const VOICE_START_METHOD: &str = "_yonder/dispatch/voice/start";
+/// How the hub sends a voice call's updates.
+pub const VOICE_UPDATE: &str = "_yonder/dispatch/voice/update";
+/// Saved شعبنهالي explanations have ids that start with this.
+pub const EXPLAIN_CONVERSATION_PREFIX: &str = "dispatch-explain-";
 
 pub fn is_dispatch(agent_id: &AgentId) -> bool {
     agent_id.as_ref() == DISPATCH_AGENT_ID
@@ -372,6 +382,70 @@ pub async fn call_hub(
     }
     socket.close(None).await.ok();
     Ok(results)
+}
+
+/// Starts a voice call through the hub and passes on the call's updates: the
+/// WebRTC answer (`{"type": "answer", "sdp"}`), errors and its end. The call
+/// lasts as long as this future runs; dropping it hangs up.
+pub async fn hub_voice(
+    address: String,
+    token: String,
+    offer: String,
+    explain: Option<String>,
+    updates: futures::channel::mpsc::UnboundedSender<serde_json::Value>,
+) -> Result<()> {
+    let route = HubRoute {
+        address: address.clone(),
+        token,
+        machine: String::new(),
+    };
+    let stream = smol::net::TcpStream::connect(&address)
+        .await
+        .with_context(|| format!("connecting to the Yonder hub at {address}"))?;
+    let (mut socket, _) = async_tungstenite::client_async(route.url("/hub"), stream)
+        .await
+        .context("opening the Yonder hub connection")?;
+    let calls = [
+        ("initialize", serde_json::json!({ "protocolVersion": 2 })),
+        (
+            VOICE_START_METHOD,
+            serde_json::json!({ "sdp": offer, "explain": explain }),
+        ),
+    ];
+    for (index, (method, params)) in calls.into_iter().enumerate() {
+        socket
+            .send(Message::text(
+                serde_json::json!({ "jsonrpc": "2.0", "id": index, "method": method, "params": params })
+                    .to_string(),
+            ))
+            .await?;
+    }
+    while let Some(message) = socket.next().await {
+        let Message::Text(text) = message? else {
+            continue;
+        };
+        let message: serde_json::Value = serde_json::from_str(&text)?;
+        if let Some(error) = message.get("error") {
+            let text = error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("The hub refused the call");
+            updates
+                .unbounded_send(serde_json::json!({ "type": "error", "message": text }))
+                .ok();
+            return Ok(());
+        }
+        if message.get("method").and_then(serde_json::Value::as_str) == Some(VOICE_UPDATE)
+            && let Some(update) = message.get("params")
+            && updates.unbounded_send(update.clone()).is_err()
+        {
+            break;
+        }
+    }
+    updates
+        .unbounded_send(serde_json::json!({ "type": "closed" }))
+        .ok();
+    Ok(())
 }
 
 #[cfg(test)]

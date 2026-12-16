@@ -23,10 +23,20 @@ use crate::relay::{AgentKey, Relay};
 pub const ASK_METHOD: &str = "_yonder/dispatch/ask";
 /// Lists Dispatch's saved conversations, newest first.
 pub const CONVERSATIONS_METHOD: &str = "_yonder/dispatch/conversations";
+/// Starts a شعبنهالي explanation of a thread's latest output.
+pub const EXPLAIN_METHOD: &str = "_yonder/dispatch/explain";
+/// Sends or drops a message شعبنهالي prepared for its thread.
+pub const PROPOSAL_METHOD: &str = "_yonder/dispatch/proposal";
+/// Starts a voice call from an app: `{sdp, explain?}`. The call's updates
+/// (the WebRTC answer, errors, its end) follow as `VOICE_UPDATE` notifications
+/// until the app stops it or disconnects.
+pub const VOICE_START_METHOD: &str = "_yonder/dispatch/voice/start";
+pub const VOICE_STOP_METHOD: &str = "_yonder/dispatch/voice/stop";
+pub const VOICE_UPDATE: &str = "_yonder/dispatch/voice/update";
 pub const MAX_PROMPT_BYTES: usize = 8_192;
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_THREAD_MESSAGE_CHARS: usize = 4_000;
-const THREAD_MESSAGE_PREFIX: &str = "Dispatch, for you: ";
+pub(crate) const THREAD_MESSAGE_PREFIX: &str = "Dispatch, for you: ";
 const APPROVAL_CONFIRM_WINDOW: Duration = Duration::from_secs(120);
 const MAX_FOLDER_CHARS: usize = 1_024;
 const TOOLS_FILE: &str = "thread-tools.json";
@@ -217,6 +227,9 @@ pub enum Record<'a> {
     },
     /// A command Codex ran while working on an answer.
     Command(&'a Value),
+    /// What Codex is doing right now: "reading", "thinking", "writing", or
+    /// the name of the tool it is calling.
+    Progress(&'a str),
 }
 
 pub type Recorder<'a> = dyn Fn(Record<'_>) + 'a;
@@ -231,6 +244,17 @@ pub struct VoiceCall {
     pub offer: String,
     pub updates: mpsc::Sender<Value>,
     pub hangup: oneshot::Receiver<()>,
+    /// The شعبنهالي conversation this call narrates, when it isn't a call to
+    /// Dispatch itself.
+    pub explain: Option<String>,
+}
+
+/// What a voice session is told, and where its conversation is saved.
+pub(crate) struct VoiceSetup<'a> {
+    pub prompt: &'a str,
+    pub instructions: &'a str,
+    /// Dispatch saves its conversation id when a voice turn completes.
+    pub state_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -331,8 +355,13 @@ impl Dispatch {
                 Either::Right(_) => return Ok(CallEnd::HungUp),
             }
         };
+        let setup = VoiceSetup {
+            prompt: VOICE_INSTRUCTIONS,
+            instructions: INSTRUCTIONS,
+            state_dir: Some(&self.state_dir),
+        };
         let result = app
-            .voice(call, call_tool, record, &self.consent, &self.state_dir)
+            .voice(call, call_tool, record, &self.consent, &setup)
             .await;
         let stop = app.stop_voice();
         futures::pin_mut!(stop);
@@ -360,19 +389,51 @@ impl Dispatch {
     }
 }
 
-struct AppServer {
+pub(crate) struct AppServer {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
     thread_id: String,
     persisted_thread: bool,
+    /// Reasoning effort for each turn, when it isn't Codex's default.
+    effort: Option<&'static str>,
+    model: Option<String>,
 }
 
 impl AppServer {
     async fn connect(codex: &Path, state_dir: &Path) -> Result<Self> {
         let work_dir = state_dir.join("workspace");
-        fs::create_dir_all(&work_dir).context("creating the Dispatch workspace")?;
+        let mut app = Self::spawn(codex, &work_dir).await?;
+        let thread_path = state_dir.join("thread-id");
+        // Codex keeps the tools a conversation started with, so a changed
+        // tool list needs a new conversation.
+        let saved_tools = fs::read_to_string(state_dir.join(TOOLS_FILE)).ok();
+        let saved_thread = match fs::read_to_string(&thread_path) {
+            Ok(_) if saved_tools.as_deref() != Some(tool_specs().to_string().as_str()) => {
+                log::info!("Dispatch tools changed; starting a new conversation");
+                Err(ErrorKind::NotFound.into())
+            }
+            saved => saved,
+        };
+        let saved_thread = match saved_thread {
+            Ok(thread_id) => Some(thread_id),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("reading the Dispatch conversation ID"),
+        };
+        app.open_thread(
+            &work_dir,
+            saved_thread.as_deref(),
+            INSTRUCTIONS,
+            tool_specs(),
+        )
+        .await?;
+        Ok(app)
+    }
+
+    /// Starts Codex App Server in `work_dir`, ready for a conversation.
+    pub(crate) async fn spawn(codex: &Path, work_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(work_dir).context("creating the Dispatch workspace")?;
         let codex = if codex.is_relative() && codex.components().count() > 1 {
             std::env::current_dir()?.join(codex)
         } else {
@@ -386,7 +447,7 @@ impl AppServer {
                 "web_search=\"disabled\"",
                 "app-server",
             ])
-            .current_dir(&work_dir)
+            .current_dir(work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -401,6 +462,8 @@ impl AppServer {
             next_id: 0,
             thread_id: String::new(),
             persisted_thread: false,
+            effort: None,
+            model: None,
         };
         app.request(
             "initialize",
@@ -411,22 +474,22 @@ impl AppServer {
         )
         .await?;
         app.send(json!({ "method": "initialized" })).await?;
+        Ok(app)
+    }
 
-        let thread_path = state_dir.join("thread-id");
-        // Codex keeps the tools a conversation started with, so a changed
-        // tool list needs a new conversation.
-        let saved_tools = fs::read_to_string(state_dir.join(TOOLS_FILE)).ok();
-        let saved_thread = match fs::read_to_string(&thread_path) {
-            Ok(_) if saved_tools.as_deref() != Some(tool_specs().to_string().as_str()) => {
-                log::info!("Dispatch tools changed; starting a new conversation");
-                Err(ErrorKind::NotFound.into())
-            }
-            saved => saved,
-        };
-        let thread = match saved_thread {
-            Ok(thread_id) => {
-                app.persisted_thread = true;
-                app.request(
+    /// Resumes `saved` or starts a new conversation with `tools`. Codex keeps
+    /// the tools a conversation started with, so they only apply to new ones.
+    pub(crate) async fn open_thread(
+        &mut self,
+        work_dir: &Path,
+        saved: Option<&str>,
+        instructions: &str,
+        tools: Value,
+    ) -> Result<()> {
+        let thread = match saved {
+            Some(thread_id) => {
+                self.persisted_thread = true;
+                self.request(
                     "thread/resume",
                     json!({
                         "threadId": thread_id.trim(),
@@ -434,13 +497,13 @@ impl AppServer {
                         "cwd": work_dir,
                         "approvalPolicy": "never",
                         "sandbox": "read-only",
-                        "developerInstructions": INSTRUCTIONS,
+                        "developerInstructions": instructions,
                     }),
                 )
                 .await
                 .context("resuming the Dispatch conversation")?
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => app
+            None => self
                 .request(
                     "thread/start",
                     json!({
@@ -448,16 +511,27 @@ impl AppServer {
                         "environments": [],
                         "approvalPolicy": "never",
                         "sandbox": "read-only",
-                        "developerInstructions": INSTRUCTIONS,
-                        "dynamicTools": tool_specs(),
+                        "developerInstructions": instructions,
+                        "dynamicTools": tools,
                     }),
                 )
                 .await
                 .context("creating the Dispatch conversation")?,
-            Err(error) => return Err(error).context("reading the Dispatch conversation ID"),
         };
-        app.thread_id = thread_id(&thread)?.to_owned();
-        Ok(app)
+        self.thread_id = thread_id(&thread)?.to_owned();
+        Ok(())
+    }
+
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(crate) fn set_effort(&mut self, effort: &'static str) {
+        self.effort = Some(effort);
+    }
+
+    pub(crate) fn set_model(&mut self, model: impl Into<String>) {
+        self.model = Some(model.into());
     }
 
     fn persist_thread(&mut self, state_dir: &Path) -> Result<()> {
@@ -537,7 +611,7 @@ impl AppServer {
         .await
     }
 
-    async fn stop_voice(&mut self) -> Result<()> {
+    pub(crate) async fn stop_voice(&mut self) -> Result<()> {
         self.request(
             "thread/realtime/stop",
             json!({ "threadId": self.thread_id }),
@@ -546,13 +620,13 @@ impl AppServer {
         Ok(())
     }
 
-    async fn voice(
+    pub(crate) async fn voice(
         &mut self,
         call: &mut VoiceCall,
         call_tool: &ToolCall,
         record: &Recorder<'_>,
         consent: &RefCell<Consent>,
-        state_dir: &Path,
+        voice: &VoiceSetup<'_>,
     ) -> Result<CallEnd> {
         let request_id = self
             .send_request(
@@ -562,8 +636,8 @@ impl AppServer {
                     "version": "v3",
                     "outputModality": "audio",
                     "transport": { "type": "webrtc", "sdp": call.offer },
-                    "prompt": VOICE_INSTRUCTIONS,
-                    "realtimeStartInstructions": INSTRUCTIONS,
+                    "prompt": voice.prompt,
+                    "realtimeStartInstructions": voice.instructions,
                 }),
             )
             .await?;
@@ -706,7 +780,9 @@ impl AppServer {
                     return Ok(CallEnd::Closed(reason.map(str::to_owned)));
                 }
                 "turn/completed" if params.pointer("/turn/status") == Some(&json!("completed")) => {
-                    self.persist_thread(state_dir)?;
+                    if let Some(state_dir) = voice.state_dir {
+                        self.persist_thread(state_dir)?;
+                    }
                     continue;
                 }
                 _ => continue,
@@ -717,22 +793,25 @@ impl AppServer {
         }
     }
 
-    async fn ask(
+    pub(crate) async fn ask(
         &mut self,
         prompt: &str,
         call_tool: &ToolCall,
         record: &Recorder<'_>,
     ) -> Result<DispatchReply> {
-        let request_id = self
-            .send_request(
-                "turn/start",
-                json!({
-                    "threadId": self.thread_id,
-                    "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
-                    "environments": [],
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "threadId": self.thread_id,
+            "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
+            "environments": [],
+        });
+        if let Some(effort) = self.effort {
+            params["effort"] = json!(effort);
+        }
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        let request_id = self.send_request("turn/start", params).await?;
+        record(Record::Progress("reading"));
         let mut reply = DispatchReply {
             text: String::new(),
             open_session_id: None,
@@ -774,6 +853,7 @@ impl AppServer {
                     .unwrap_or_default();
                 let call_id = params["callId"].as_str().unwrap_or_default();
                 let arguments = &params["arguments"];
+                record(Record::Progress(tool));
                 let (success, text) = match call_tool(tool, arguments.clone()).await {
                     Ok(result) => {
                         record(Record::Tool {
@@ -801,6 +881,13 @@ impl AppServer {
                 self.send_tool_result(id, success, text).await?;
             } else if from_turn {
                 match method {
+                    "item/started" => match params["item"]["type"].as_str() {
+                        Some("reasoning") => record(Record::Progress("thinking")),
+                        Some("agentMessage") if params["item"]["phase"] != "commentary" => {
+                            record(Record::Progress("writing"))
+                        }
+                        _ => {}
+                    },
                     "item/completed" => {
                         let item = &params["item"];
                         if item["type"] == "commandExecution" {
@@ -838,7 +925,7 @@ impl AppServer {
     }
 }
 
-fn rpc_result(method: &str, mut message: Value) -> Result<Value> {
+pub(crate) fn rpc_result(method: &str, mut message: Value) -> Result<Value> {
     if let Some(error) = message.pointer("/error/message").and_then(Value::as_str) {
         bail!("{method}: {error}");
     }
@@ -909,7 +996,7 @@ pub fn step(
     text: &str,
 ) -> Value {
     let mut update = json!({
-        "sessionUpdate": "tool_call",
+        "sessionUpdate": "tool_call_update",
         "toolCallId": call_id,
         "title": format!("{verb} {target}"),
         "kind": kind,
@@ -1065,7 +1152,7 @@ pub fn command_update(item: &Value) -> Value {
         output.push_str(&format!("Exit code {code}"));
     }
     json!({
-        "sessionUpdate": "tool_call",
+        "sessionUpdate": "tool_call_update",
         "toolCallId": item["id"],
         "title": command,
         "kind": "execute",

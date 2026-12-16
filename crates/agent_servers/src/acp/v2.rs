@@ -223,6 +223,14 @@ struct StdioStartup {
     drain: Option<futures::channel::oneshot::Sender<LocalBoxFuture<'static, ()>>>,
 }
 
+#[derive(Clone)]
+struct HubAgentSwitch {
+    from: AgentId,
+    history_cursor: Option<usize>,
+}
+
+const HUB_HISTORY_CURSOR: &str = "yonder/historyCursor";
+
 impl AcpV2Connection {
     /// Speaks ACP over existing line streams instead of a process, e.g. a
     /// websocket to the Yonder hub, which relays to the real agent.
@@ -1009,7 +1017,7 @@ impl AcpV2Connection {
         work_dirs: PathList,
         title: Option<SharedString>,
         replay_history: bool,
-        switch_from: Option<AgentId>,
+        switch: Option<HubAgentSwitch>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         if is_connection_closed(&self.connection) {
@@ -1048,9 +1056,9 @@ impl AcpV2Connection {
             closing,
         )) = existing
         {
-            if switch_from.is_some() && initialization.is_none() && !closing {
-                // A previous turn in this Yonder thread used this connection.
-                // Its provider session has since been superseded by the hub.
+            if switch.is_some() && initialization.is_none() && !closing {
+                // The local binding belongs to the previous attachment, even
+                // if the hub reuses its provider session.
                 self.remove_session(&session_id, thread.entity_id());
             } else {
                 if closing {
@@ -1086,7 +1094,7 @@ impl AcpV2Connection {
                                 work_dirs,
                                 title,
                                 replay_history,
-                                switch_from,
+                                switch,
                                 cx,
                             )
                         })
@@ -1102,16 +1110,17 @@ impl AcpV2Connection {
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
-        let switching = switch_from.is_some();
-        if let Some(source) = switch_from {
-            request = request.meta(
-                [(
-                    "yonder/switchFrom".into(),
-                    serde_json::json!(source.as_ref()),
-                )]
-                .into_iter()
-                .collect::<acp::Meta>(),
+        let switching = switch.is_some();
+        if let Some(switch) = switch {
+            let mut meta = acp::Meta::new();
+            meta.insert(
+                "yonder/switchFrom".into(),
+                serde_json::json!(switch.from.as_ref()),
             );
+            if let Some(cursor) = switch.history_cursor {
+                meta.insert(HUB_HISTORY_CURSOR.into(), serde_json::json!(cursor));
+            }
+            request = request.meta(meta);
         }
         let thread =
             match self.create_session_thread(session_id.clone(), project, context, title, cx) {
@@ -1237,9 +1246,86 @@ impl AcpV2Connection {
         project: Entity<Project>,
         work_dirs: PathList,
         title: Option<SharedString>,
+        history_cursor: Option<usize>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        self.open_session(session_id, project, work_dirs, title, true, Some(from), cx)
+        self.open_session(
+            session_id,
+            project,
+            work_dirs,
+            title,
+            history_cursor.is_none(),
+            Some(HubAgentSwitch {
+                from,
+                history_cursor,
+            }),
+            cx,
+        )
+    }
+
+    pub fn hub_history_cursor(&self, session_id: &acp::SessionId, cx: &App) -> Task<Result<usize>> {
+        let request = match self.hub_session_control_request(session_id, HUB_HISTORY_CURSOR) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let response = Self::ordered_request(
+            &self.connection,
+            &self.dispatch_tx,
+            request,
+            || Ok(()),
+            |_| None,
+            |response, _| {
+                response
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(HUB_HISTORY_CURSOR))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|cursor| usize::try_from(cursor).ok())
+                    .context("The hub did not return a chat history cursor")
+            },
+            cx,
+        );
+        cx.foreground_executor().spawn(response)
+    }
+
+    pub fn confirm_hub_transcript(&self, thread: &Entity<AcpThread>, cx: &App) -> Result<()> {
+        let mut owners = self.session_owners.borrow_mut();
+        let owner = owners
+            .get_mut(thread.read(cx).session_id())
+            .filter(|owner| owner.thread.entity_id() == thread.entity_id())
+            .context("The new chat session was released before attaching its history")?;
+        owner.history_loaded = true;
+        Ok(())
+    }
+
+    pub fn release_hub_switch(&self, session_id: &acp::SessionId, cx: &App) -> Task<Result<()>> {
+        let request = match self.hub_session_control_request(session_id, "yonder/releaseSwitch") {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let response = Self::scoped_request(&self.connection, &self.dispatch_tx, request);
+        cx.foreground_executor()
+            .spawn(async move { response.await.map(|_| ()) })
+    }
+
+    fn hub_session_control_request(
+        &self,
+        session_id: &acp::SessionId,
+        operation: &str,
+    ) -> Result<acp::ResumeSessionRequest> {
+        let cwd = self
+            .session_owners
+            .borrow()
+            .get(session_id)
+            .map(|owner| owner.context.cwd.clone())
+            .context("The chat is no longer connected to the hub")?;
+        Ok(
+            acp::ResumeSessionRequest::new(session_id.clone(), cwd).meta(
+                [(operation.into(), serde_json::Value::Bool(true))]
+                    .into_iter()
+                    .collect::<acp::Meta>(),
+            ),
+        )
     }
 
     fn ordered_response<Request: JsonRpcRequest + 'static>(

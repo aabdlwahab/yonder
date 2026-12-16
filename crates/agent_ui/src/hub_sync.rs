@@ -33,6 +33,7 @@ pub struct HubSync {
     token: Option<String>,
     machines: Vec<String>,
     thread_agents: Option<Vec<String>>,
+    deferred_agent_switch: bool,
     status: HubStatus,
     conversations: Vec<DispatchConversation>,
     conversation_total: usize,
@@ -160,6 +161,7 @@ pub fn init(cx: &mut App) {
             token: None,
             machines: Vec::new(),
             thread_agents: None,
+            deferred_agent_switch: false,
             status: HubStatus::Off,
             conversations: Vec::new(),
             conversation_total: 0,
@@ -221,6 +223,10 @@ impl HubSync {
 
     pub(crate) fn thread_agents(&self) -> Option<&[String]> {
         self.thread_agents.as_deref()
+    }
+
+    pub(crate) fn supports_deferred_agent_switch(&self) -> bool {
+        self.deferred_agent_switch
     }
 
     /// Dispatch's saved conversations, newest first.
@@ -290,6 +296,14 @@ impl HubSync {
         }
     }
 
+    /// The hub's address and token while connected, for a call of its own.
+    pub(crate) fn credentials(&self) -> Option<(String, String)> {
+        if !matches!(self.status, HubStatus::Connected { .. }) {
+            return None;
+        }
+        Some((self.address()?.to_owned(), self.token.clone()?))
+    }
+
     pub(crate) fn address(&self) -> Option<&str> {
         self.settings
             .address
@@ -306,6 +320,54 @@ impl HubSync {
         calls.push(("_yonder/dispatch/ask", json!({ "prompt": prompt })));
         // Give the hub time to return its own error if the 90-second turn times out.
         self.request(calls, Duration::from_secs(100), cx)
+    }
+
+    /// Asks شعبنهالي to explain a thread's latest output. The explanation
+    /// is a saved Dispatch conversation; this returns its id.
+    pub(crate) fn explain(
+        &self,
+        session_id: &acp::SessionId,
+        local_reply: Option<Value>,
+        depth: &str,
+        cx: &App,
+    ) -> Task<Result<acp::SessionId>> {
+        #[derive(Deserialize)]
+        struct Started {
+            conversation: String,
+        }
+        let request = self.request::<Started>(
+            vec![(
+                agent_servers::EXPLAIN_METHOD,
+                json!({ "sessionId": session_id.to_string(), "localReply": local_reply, "depth": depth }),
+            )],
+            Duration::from_secs(20),
+            cx,
+        );
+        cx.background_spawn(async move {
+            Ok(acp::SessionId::new(request.await?.conversation))
+        })
+    }
+
+    /// Sends or drops a message شعبنهالي prepared for its thread.
+    pub(crate) fn answer_proposal(
+        &self,
+        conversation: &acp::SessionId,
+        proposal: &str,
+        send: bool,
+        cx: &App,
+    ) -> Task<Result<Value>> {
+        self.request(
+            vec![(
+                agent_servers::PROPOSAL_METHOD,
+                json!({
+                    "conversation": conversation.to_string(),
+                    "proposal": proposal,
+                    "send": send,
+                }),
+            )],
+            Duration::from_secs(40),
+            cx,
+        )
     }
 
     pub(crate) fn sync_session(
@@ -387,6 +449,7 @@ impl HubSync {
         self.settings = HubSettings::get_global(cx).clone();
         self._sync = None;
         self.thread_agents = None;
+        self.deferred_agent_switch = false;
         self.conversations.clear();
         self.conversation_total = 0;
         let Some(address) = self
@@ -507,6 +570,11 @@ impl HubSync {
             .first()
             .and_then(|result| result.get("threadAgents"))
             .and_then(|agents| serde_json::from_value(agents.clone()).ok());
+        self.deferred_agent_switch = results
+            .first()
+            .and_then(|result| result.get("deferredAgentSwitch"))
+            .and_then(Value::as_bool)
+            .unwrap_or_default();
         self.machines = machines.clone();
         self.status = HubStatus::Connected {
             machines,

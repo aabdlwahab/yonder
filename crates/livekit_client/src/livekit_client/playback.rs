@@ -44,6 +44,9 @@ pub(crate) struct AudioStack {
     mixer: Arc<Mutex<audio_mixer::AudioMixer>>,
     _output_task: RefCell<Weak<Task<()>>>,
     next_ssrc: AtomicI32,
+    /// Samples sent in place of the microphone until they run out, at
+    /// [`SAMPLE_RATE`] with [`CHANNEL_COUNT`] interleaved channels.
+    injected: Arc<Mutex<VecDeque<i16>>>,
 }
 
 impl AudioStack {
@@ -77,12 +80,26 @@ impl AudioStack {
             mixer,
             _output_task: RefCell::new(Weak::new()),
             next_ssrc: AtomicI32::new(1),
+            injected: Arc::default(),
         }
+    }
+
+    /// Sends `samples` in place of the microphone, then the microphone again.
+    pub(crate) fn inject_capture(&self, samples: impl IntoIterator<Item = i16>) {
+        self.injected.lock().extend(samples);
     }
 
     pub(crate) fn play_remote_audio_track(
         &self,
         track: &livekit::track::RemoteAudioTrack,
+        output_audio_device: Option<DeviceId>,
+    ) -> AudioStream {
+        self.play_rtc_audio_track(track.rtc_track(), output_audio_device)
+    }
+
+    pub(crate) fn play_rtc_audio_track(
+        &self,
+        track: livekit::webrtc::audio_track::RtcAudioTrack,
         output_audio_device: Option<DeviceId>,
     ) -> AudioStream {
         let output_task = self.start_output(output_audio_device);
@@ -98,7 +115,7 @@ impl AudioStack {
         self.mixer.lock().add_source(source.clone());
 
         let mut stream = NativeAudioStream::new(
-            track.rtc_track(),
+            track,
             source.sample_rate as i32,
             source.num_channels as i32,
         );
@@ -178,17 +195,67 @@ impl AudioStack {
             RtcAudioSource::Native(source.clone()),
         );
 
+        let (stream, input_lag_us) = self.capture_microphone_into(source, cx);
+        Ok((super::LocalAudioTrack(track), stream, input_lag_us))
+    }
+
+    /// Feeds the microphone, with echo cancellation, into `source`, and any
+    /// injected audio in its place while that plays.
+    pub(crate) fn capture_microphone_into(
+        &self,
+        source: NativeAudioSource,
+        cx: &AsyncApp,
+    ) -> (AudioStream, Arc<AtomicU64>) {
         let apm = self.apm.clone();
 
         let input_lag_us = Arc::new(AtomicU64::new(0));
         let (frame_tx, mut frame_rx) = futures::channel::mpsc::channel::<TimestampedFrame>(1);
         let transmit_task = self.executor.spawn_with_priority(Priority::RealtimeAudio, {
             let input_lag_us = input_lag_us.clone();
+            let injected = self.injected.clone();
+            let source = source.clone();
             async move {
                 while let Some(timestamped) = frame_rx.next().await {
                     let lag = timestamped.captured_at.elapsed();
                     input_lag_us.store(lag.as_micros() as u64, Ordering::Relaxed);
+                    // Injected audio replaces the microphone while it plays.
+                    if !injected.lock().is_empty() {
+                        continue;
+                    }
                     source.capture_frame(&timestamped.frame).await.log_err();
+                }
+            }
+        });
+        // Plays injected audio in 10 ms frames whether or not the microphone
+        // delivers any, so it goes out even when the microphone is muted.
+        let inject_task = self.executor.spawn_with_priority(Priority::RealtimeAudio, {
+            let injected = self.injected.clone();
+            let executor = self.executor.clone();
+            async move {
+                let channels = CHANNEL_COUNT.get() as usize;
+                let samples_per_channel = (SAMPLE_RATE.get() / 100) as usize;
+                loop {
+                    let frame = {
+                        let mut injected = injected.lock();
+                        (!injected.is_empty()).then(|| {
+                            (0..samples_per_channel * channels)
+                                .map(|_| injected.pop_front().unwrap_or(0))
+                                .collect::<Vec<i16>>()
+                        })
+                    };
+                    match frame {
+                        Some(samples) => {
+                            let frame = AudioFrame {
+                                data: Cow::Owned(samples),
+                                sample_rate: SAMPLE_RATE.get(),
+                                num_channels: channels as u32,
+                                samples_per_channel: samples_per_channel as u32,
+                            };
+                            source.capture_frame(&frame).await.log_err();
+                            executor.timer(Duration::from_millis(10)).await;
+                        }
+                        None => executor.timer(Duration::from_millis(20)).await,
+                    }
                 }
             }
         });
@@ -212,16 +279,16 @@ impl AudioStack {
 
         let on_drop = util::defer(|| {
             drop(transmit_task);
+            drop(inject_task);
             drop(capture_task);
         });
-        Ok((
-            super::LocalAudioTrack(track),
+        (
             AudioStream {
                 _drop: Box::new(on_drop),
                 remote_playback_diagnostics: None,
             },
             input_lag_us,
-        ))
+        )
     }
 
     async fn play_output(

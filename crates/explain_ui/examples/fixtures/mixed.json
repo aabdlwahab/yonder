@@ -1,0 +1,54 @@
+{
+  "summary": "الـ cache بيوفّر علينا وقت لما نطلب نفس البيانات تاني.",
+  "kind": "flow",
+  "parts": [{"id":"app","label":"App"},{"id":"cache","label":"Cache"}],
+  "links": [{"from":"app","to":"cache"}],
+  "steps": [{"say":"الـ App بيسأل الـ cache."}],
+  "scenes": [
+    {
+      "summary":"أول طلب","kind":"flow",
+      "parts":[{"id":"app","label":"App","color":"blue"},{"id":"cache","label":"Cache","color":"teal"}],
+      "links":[{"from":"app","to":"cache"}],
+      "steps":[{"say":"الـ App بيسأل الـ cache.","move":["app","cache"]}]
+    },
+    {
+      "summary":"مثال من حياتنا","kind":"illustration",
+      "illustration":{
+        "alt":"كتاب مفتوح وفنجان قهوة على المكتب",
+        "layers":[
+          {"paths":[
+            {"fill":"#AE7553","points":[[15,127],[299,127],[315,143],[4,143]]},
+            {"fill":"#814930","points":[[4,143],[315,143],[315,151],[4,151]]},
+            {"stroke":"#66BDB7","width":6,"points":[[48,131],[26,65],[76,27],[90,35]]},
+            {"fill":"#FFDD82","points":[[78,62],[92,94,107,58]]},
+            {"fill":"#48A49E","points":[[63,67],[61,27,102,20,116,49]]},
+            {"fill":"#66BDB7","points":[[22,132],[42,113,65,132]]},
+            {"stroke":"#DF7856","width":5,"points":[[275,104],[307,95,296,123,274,121]]},
+            {"fill":"#DF7856","points":[[244,100],[280,100],[275,129],[267,136,249,130]]},
+            {"fill":"#67382B","stroke":"#FFE1B9","width":2,"points":[[244,100],[244,94,280,94,280,100],[280,106,244,106,244,100]]}
+          ]},
+          {"origin":[146,125],"paths":[
+            {"fill":"#298C89","points":[[60,134],[72,89],[145,91],[215,89],[230,134],[145,141]]},
+            {"fill":"#FFE6B0","points":[[145,89],[118,69,77,76],[66,126],[119,119,145,137]]},
+            {"fill":"#FFF4D5","points":[[145,89],[179,68,211,76],[224,126],[177,120,145,137]]},
+            {"stroke":"#BB9573","width":2,"points":[[84,88],[107,84,134,97]]},
+            {"stroke":"#BB9573","width":2,"points":[[82,98],[107,94,134,107]]},
+            {"stroke":"#BB9573","width":2,"points":[[80,108],[107,104,134,117]]},
+            {"stroke":"#BB9573","width":2,"points":[[157,97],[180,85,204,88]]},
+            {"stroke":"#BB9573","width":2,"points":[[157,107],[180,95,206,98]]},
+            {"fill":"#DD6148","points":[[174,117],[178,145],[184,139],[191,143],[186,115]]}
+          ],"frames":[{"offset":[0,-20],"scale":0.75,"rotation":-8,"opacity":0.55},{}]}
+        ]
+      },
+      "parts":[], "links":[],
+      "steps":[{"say":"تخيّل إنك جبت كتاب من الرف."},{"say":"لو سيبته مفتوح على مكتبك هترجعله أسرع."}]
+    },
+    {
+      "summary":"تاني طلب","kind":"sequence",
+      "parts":[{"id":"app","label":"App","color":"blue"},{"id":"cache","label":"Cache","color":"teal"}],
+      "links":[],
+      "steps":[{"say":"الـ App بيطلب نفس البيانات.","messages":[{"from":"app","to":"cache","text":"get(key)"}]},
+               {"say":"الـ cache بيرد فورًا.","messages":[{"from":"cache","to":"app","text":"cached value","reply":true}]}]
+    }
+  ]
+}

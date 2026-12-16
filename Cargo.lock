@@ -483,6 +483,7 @@ dependencies = [
  "db",
  "editor",
  "eval_utils",
+ "explain_ui",
  "extension",
  "extension_host",
  "feature_flags",
@@ -507,6 +508,7 @@ dependencies = [
  "language_model",
  "language_models",
  "languages",
+ "livekit_client",
  "log",
  "lru",
  "lsp",
@@ -5946,6 +5948,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "explain_ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assets",
+ "gpui",
+ "gpui_platform",
+ "log",
+ "serde",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "yonder_visuals",
+]
+
+[[package]]
 name = "explorer_command_injector"
 version = "0.1.0"
 dependencies = [
@@ -10173,10 +10193,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "async-tungstenite",
  "audio",
  "collections",
  "coreaudio-rs 0.12.1",
  "cpal",
+ "explain_ui",
  "futures 0.3.34",
  "gpui",
  "gpui_platform",
@@ -10194,10 +10216,12 @@ dependencies = [
  "postage",
  "rodio",
  "serde",
+ "serde_json",
  "serde_urlencoded",
  "settings",
  "simplelog",
  "smallvec",
+ "smol",
  "tokio",
  "ui",
  "util",
@@ -14426,7 +14450,7 @@ checksum = "76979bea66e7875e7509c4ec5300112b316af87fa7a252ca91c448b32dfe3993"
 dependencies = [
  "bitflags 2.13.1",
  "memchr",
- "pulldown-cmark-escape",
+ "pulldown-cmark-escape 0.10.1",
  "unicase",
 ]
 
@@ -14438,6 +14462,7 @@ checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
 dependencies = [
  "bitflags 2.13.1",
  "memchr",
+ "pulldown-cmark-escape 0.11.0",
  "unicase",
 ]
 
@@ -14446,6 +14471,12 @@ name = "pulldown-cmark-escape"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd348ff538bc9caeda7ee8cad2d1d48236a1f443c1fa3913c6a02fe0043b1dd3"
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pulley-interpreter"
@@ -22504,6 +22535,7 @@ dependencies = [
  "paths",
  "project",
  "prompt_store",
+ "pulldown-cmark 0.13.6",
  "rand 0.9.4",
  "recent_projects",
  "release_channel",
@@ -22515,6 +22547,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "settings",
  "shellexpand",
  "smol",
@@ -22527,6 +22560,15 @@ dependencies = [
  "tokio-rustls",
  "util",
  "watch",
+ "yonder_visuals",
+]
+
+[[package]]
+name = "yonder_visuals"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
 ]
 
 [[package]]

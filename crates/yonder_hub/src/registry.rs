@@ -126,6 +126,8 @@ mod tests {
             native_session: None,
             original_agent: None,
             needs_context: false,
+            previous_agents: Default::default(),
+            context_cursor: None,
             cwd: "/home/a/api".into(),
             title: Some("Fix login race".into()),
             state: "idle".into(),

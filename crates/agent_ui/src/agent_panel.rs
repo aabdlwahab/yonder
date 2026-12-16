@@ -1136,6 +1136,12 @@ pub struct AgentPanel {
     focus_handle: FocusHandle,
     base_view: BaseView,
     thread_tabs: Vec<ThreadId>,
+    /// شعبنهالي's explanations, each with a tab of its own. They're kept here
+    /// because Dispatch conversations have no saved thread to reopen from.
+    explain_tabs: Vec<Entity<ConversationView>>,
+    /// The شعبنهالي tab: the panel lists the explanations instead of a chat.
+    explain_list_open: bool,
+    _explain_voice_observation: Subscription,
     last_created_entry_kind: AgentPanelEntryKind,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
@@ -1554,6 +1560,8 @@ impl AgentPanel {
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
         });
+        let _explain_voice_observation =
+            cx.observe_global::<crate::explain_voice::ExplainVoice>(|_, cx| cx.notify());
 
         cx.on_release(|this, cx| {
             this.dismiss_all_terminal_notifications(cx);
@@ -1564,6 +1572,9 @@ impl AgentPanel {
             workspace_id,
             base_view,
             thread_tabs: Vec::new(),
+            explain_tabs: Vec::new(),
+            explain_list_open: false,
+            _explain_voice_observation,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
             workspace,
             user_store,
@@ -4444,12 +4455,25 @@ impl AgentPanel {
         let old_view = std::mem::replace(&mut self.base_view, new_view);
         self.retain_running_thread(old_view, cx);
 
+        self.explain_list_open = false;
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
+            let view = conversation_view.clone();
             let conversation_view = conversation_view.read(cx);
             let thread_agent = conversation_view.agent_key().clone();
             // Dispatch conversations aren't threads of any project: they get
-            // no tab and don't become the agent for new threads.
+            // no thread tab and don't become the agent for new threads.
+            // شعبنهالي's explanations get a tab of their own.
             let is_dispatch = thread_agent.is_dispatch();
+            if is_dispatch
+                && conversation_tab::enabled(cx)
+                && conversation_view
+                    .root_session_id
+                    .as_ref()
+                    .is_some_and(crate::explain_voice::is_explain)
+                && !self.explain_tabs.contains(&view)
+            {
+                self.explain_tabs.push(view);
+            }
             if conversation_tab::enabled(cx)
                 && !is_dispatch
                 && !self.thread_tabs.contains(&conversation_view.thread_id)
@@ -4594,7 +4618,9 @@ impl AgentPanel {
     }
 
     fn render_panel_thread_tabs(&self, cx: &Context<Self>) -> Option<TabBar> {
-        if !conversation_tab::enabled(cx) || self.thread_tabs.is_empty() {
+        if !conversation_tab::enabled(cx)
+            || (self.thread_tabs.is_empty() && self.explain_tabs.is_empty())
+        {
             return None;
         }
         let store = ThreadMetadataStore::try_global(cx);
@@ -4645,9 +4671,16 @@ impl AgentPanel {
                         })),
                 )
             })
+            .map(IntoElement::into_any_element)
+            .chain(self.render_explain_tabs(cx))
             .collect::<Vec<_>>();
         (!tabs.is_empty()).then(|| {
-            TabBar::new("agent-thread-tabs").children(tabs).end_child(
+            TabBar::new("agent-thread-tabs")
+                .when(!self.explain_tabs.is_empty(), |bar| {
+                    bar.start_child(self.render_explain_list_tab(cx))
+                })
+                .children(tabs)
+                .end_child(
                 IconButton::new("new-agent-panel-tab", IconName::Plus)
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("New thread in panel"))
@@ -4657,6 +4690,337 @@ impl AgentPanel {
                     })),
             )
         })
+    }
+
+    pub(crate) fn explanation_workspace(&self) -> Option<Entity<Workspace>> {
+        self.workspace.upgrade()
+    }
+
+    fn select_explain_tab(
+        &mut self,
+        view: Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_conversation_tab(view, window, cx);
+        self.explain_list_open = false;
+        if !self.present_active_conversation(window, cx) {
+            self.activation_focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes an explanation's tab and hangs up its voice call.
+    pub(crate) fn close_explain_tab(
+        &mut self,
+        view: Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.explain_tabs.iter().position(|tab| *tab == view) else {
+            return;
+        };
+        self.explain_tabs.remove(index);
+        if let Some(tab) = view.read(cx).editor_tab()
+            && let Some(workspace) = self.workspace.upgrade()
+            && let Some(pane) = workspace.read(cx).pane_for_item_id(tab.entity_id())
+        {
+            pane.update(cx, |pane, cx| {
+                pane.close_item_by_id(tab.entity_id(), workspace::SaveIntent::Close, window, cx)
+                    .detach_and_log_err(cx);
+            });
+        }
+        if let Some(conversation) = view.read(cx).root_session_id.clone() {
+            crate::explain_voice::stop(&conversation, cx);
+        }
+        self.remove_retained_thread(&view.read(cx).thread_id);
+        if self.active_conversation_view() == Some(&view) {
+            // Dropped here so switching away doesn't keep it.
+            self.base_view = BaseView::Uninitialized;
+            let next_explanation = self
+                .explain_tabs
+                .get(index)
+                .or_else(|| self.explain_tabs.last())
+                .cloned();
+            if let Some(next) = next_explanation.filter(|_| !self.explain_list_open) {
+                self.activate_conversation_tab(next, window, cx);
+            } else if let Some(&next) = self.thread_tabs.last() {
+                let list_open = self.explain_list_open;
+                self.select_panel_thread(next, window, cx);
+                self.explain_list_open = list_open;
+            } else {
+                self.refresh_base_view_subscriptions(window, cx);
+                cx.emit(AgentPanelEvent::ActiveViewChanged);
+            }
+        }
+        if self.explain_tabs.is_empty() {
+            self.explain_list_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn explain_title(view: &ConversationView, cx: &App) -> SharedString {
+        let title = view.title(cx);
+        let prefix = format!("{}: ", explain_ui::NAME);
+        match title.strip_prefix(prefix.as_str()) {
+            Some(rest) if !rest.trim().is_empty() => rest.to_owned().into(),
+            _ => title,
+        }
+    }
+
+    /// What the voice call is doing in this explanation, if it has the call.
+    pub(crate) fn explain_voice_status(
+        view: &ConversationView,
+        cx: &App,
+    ) -> Option<crate::explain_voice::VoiceStatus> {
+        let (conversation, status) = crate::explain_voice::status(cx)?;
+        (view.root_session_id.as_ref() == Some(&conversation)).then_some(status)
+    }
+
+    pub(crate) fn explain_voice_label(status: crate::explain_voice::VoiceStatus) -> &'static str {
+        match status {
+            crate::explain_voice::VoiceStatus::Connecting => "بيوصل…",
+            crate::explain_voice::VoiceStatus::Talking => "بيتكلم",
+            crate::explain_voice::VoiceStatus::Listening => "بيسمعك",
+        }
+    }
+
+    /// An explanation's tab: شعبنهالي's face and an accent tint set it apart
+    /// from thread tabs, and a mic shows while it has the voice call.
+    fn render_explain_tabs(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let colors = cx.theme().colors();
+        let accent = colors.text_accent;
+        let active = self.active_conversation_view().cloned();
+        self.explain_tabs
+            .iter()
+            .enumerate()
+            .map(|(index, view)| {
+                let title = Self::explain_title(view.read(cx), cx);
+                let voice = Self::explain_voice_status(view.read(cx), cx);
+                let selected = !self.explain_list_open && active.as_ref() == Some(view);
+                let key = SharedString::from(format!("explain-tab-{index}"));
+                let select = view.clone();
+                let close = view.clone();
+                Tab::new(key.clone())
+                    .toggle_state(selected)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .pl_0p5()
+                            .pr_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(accent.opacity(if selected { 0.6 } else { 0.3 }))
+                            .bg(accent.opacity(if selected { 0.16 } else { 0.08 }))
+                            .child(explain_ui::face(px(14.)))
+                            .child(
+                                div().max_w(px(130.)).child(
+                                    Label::new(title.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent)
+                                        .single_line(),
+                                ),
+                            )
+                            .when_some(voice, |this, status| {
+                                this.child(
+                                    Icon::new(IconName::Mic)
+                                        .size(IconSize::XSmall)
+                                        .color(match status {
+                                            crate::explain_voice::VoiceStatus::Listening => {
+                                                Color::Error
+                                            }
+                                            _ => Color::Accent,
+                                        }),
+                                )
+                            }),
+                    )
+                    .tooltip(Tooltip::text(match voice {
+                        Some(status) => format!(
+                            "{}: {title} · الميك شغال، {}",
+                            explain_ui::NAME,
+                            Self::explain_voice_label(status)
+                        ),
+                        None => format!("{}: {title}", explain_ui::NAME),
+                    }))
+                    .end_slot(
+                        IconButton::new(key, IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("اقفل الشرح"))
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                cx.stop_propagation();
+                                panel.close_explain_tab(close.clone(), window, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.select_explain_tab(select.clone(), window, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The شعبنهالي tab at the start of the tab bar: its face, how many
+    /// explanations are open, and a mic while one of them has the voice call.
+    fn render_explain_list_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let accent = colors.text_accent;
+        let open = self.explain_list_open;
+        let voice = crate::explain_voice::status(cx).filter(|(conversation, _)| {
+            self.explain_tabs
+                .iter()
+                .any(|view| view.read(cx).root_session_id.as_ref() == Some(conversation))
+        });
+        h_flex()
+            .id("explain-list-tab")
+            .h(Tab::container_height(cx))
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_r_1()
+            .border_color(colors.border)
+            .when(open, |this| this.border_b_0().bg(colors.tab_active_background))
+            .when(!open, |this| this.bg(accent.opacity(0.06)))
+            .hover(|style| style.bg(accent.opacity(0.14)))
+            .cursor_pointer()
+            .child(explain_ui::face(px(16.)))
+            .child(
+                div()
+                    .px_1()
+                    .rounded_full()
+                    .bg(accent.opacity(0.2))
+                    .child(
+                        Label::new(self.explain_tabs.len().to_string())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Accent),
+                    ),
+            )
+            .when_some(voice, |this, (_, status)| {
+                this.child(Icon::new(IconName::Mic).size(IconSize::XSmall).color(
+                    match status {
+                        crate::explain_voice::VoiceStatus::Listening => Color::Error,
+                        _ => Color::Accent,
+                    },
+                ))
+            })
+            .tooltip(Tooltip::text(format!("كل شروحات {}", explain_ui::NAME)))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.explain_list_open = !panel.explain_list_open;
+                cx.notify();
+            }))
+    }
+
+    /// The شعبنهالي tab's page: every open explanation, which one has the
+    /// microphone and whether it's talking or listening, with buttons to
+    /// open it, hang up its voice, or close it.
+    pub(crate) fn render_explain_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let accent = colors.text_accent;
+        let rows = self.explain_tabs.iter().enumerate().map(|(index, view)| {
+            let title = Self::explain_title(view.read(cx), cx);
+            let voice = Self::explain_voice_status(view.read(cx), cx);
+            let conversation = view.read(cx).root_session_id.clone();
+            let select = view.clone();
+            let close = view.clone();
+            let (icon, icon_color, status) = match voice {
+                Some(status) => (
+                    IconName::Mic,
+                    match status {
+                        crate::explain_voice::VoiceStatus::Listening => Color::Error,
+                        _ => Color::Accent,
+                    },
+                    format!("الميك شغال · {}", Self::explain_voice_label(status)),
+                ),
+                None => (IconName::MicMute, Color::Muted, "الميك مقفول".to_owned()),
+            };
+            h_flex()
+                .id(SharedString::from(format!("explain-row-{index}")))
+                .w_full()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(if voice.is_some() {
+                    accent.opacity(0.5)
+                } else {
+                    colors.border_variant
+                })
+                .when(voice.is_some(), |this| this.bg(accent.opacity(0.08)))
+                .hover(|style| style.bg(colors.element_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.select_explain_tab(select.clone(), window, cx)
+                }))
+                .child(explain_ui::face(px(28.)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(Label::new(title).single_line())
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color))
+                                .child(
+                                    Label::new(status)
+                                        .size(LabelSize::Small)
+                                        .color(if voice.is_some() {
+                                            icon_color
+                                        } else {
+                                            Color::Muted
+                                        }),
+                                ),
+                        ),
+                )
+                .when_some(conversation.filter(|_| voice.is_some()), |this, conversation| {
+                    this.child(
+                        Button::new(SharedString::from(format!("explain-hang-up-{index}")), "وقّف الصوت")
+                            .style(ButtonStyle::Tinted(ui::TintColor::Error))
+                            .label_size(LabelSize::Small)
+                            .start_icon(Icon::new(IconName::MicMute).size(IconSize::XSmall))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::explain_voice::stop(&conversation, cx);
+                            })),
+                    )
+                })
+                .child(
+                    IconButton::new(SharedString::from(format!("explain-close-{index}")), IconName::Close)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text("اقفل الشرح"))
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            cx.stop_propagation();
+                            panel.close_explain_tab(close.clone(), window, cx);
+                        })),
+                )
+        });
+        v_flex()
+            .id("explain-list")
+            .debug_selector(|| "explain-list".into())
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(explain_ui::face(px(20.)))
+                    .child(Label::new(format!("شروحات {}", explain_ui::NAME)).size(LabelSize::Large))
+                    .child(div().flex_1())
+                    .when(!self.explain_tabs.is_empty(), |header| header.child(
+                        Button::new("explain-close-all", "اقفل الكل")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                for view in panel.explain_tabs.clone() {
+                                    panel.close_explain_tab(view, window, cx);
+                                }
+                            })),
+                    )),
+            )
+            .when(self.explain_tabs.is_empty(), |list| {
+                list.child(Label::new("مفيش شروحات مفتوحة. اضغط على شعبنهالي تحت أي رد عشان تبدأ.").color(Color::Muted))
+            })
+            .children(rows)
     }
 
     fn refresh_base_view_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4861,12 +5225,8 @@ impl AgentPanel {
         // load would overwrite the title this thread last showed.
         let title = saved_title.or(title);
         let initial_content = is_draft
-            .then(|| crate::draft_prompt_store::read(thread_id, cx))
-            .flatten()
-            .map(|blocks| AgentInitialContent::ContentBlock {
-                blocks,
-                auto_submit: false,
-            });
+            .then(|| Self::saved_draft_content(thread_id, cx))
+            .flatten();
 
         self.external_thread(
             Some(agent),
@@ -4881,6 +5241,66 @@ impl AgentPanel {
         );
     }
 
+    pub(crate) fn restore_editor_chat(
+        &mut self,
+        saved: &conversation_tab::SavedConversationTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConversationView> {
+        if let Some(view) = self
+            .conversation_view_for_id(&saved.thread_id, cx)
+            .or_else(|| {
+                self.draft_thread
+                    .as_ref()
+                    .filter(|view| view.read(cx).thread_id == saved.thread_id)
+            })
+        {
+            return view.clone();
+        }
+        let metadata = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry(saved.thread_id).cloned());
+        let (agent, session_id, work_dirs, title) = match metadata {
+            Some(metadata) => (
+                Agent::from(metadata.agent_id.clone()),
+                metadata.session_id.clone(),
+                Some(metadata.folder_paths().clone()),
+                metadata.title(),
+            ),
+            None => (saved.agent.clone(), saved.session_id.clone(), None, None),
+        };
+        let initial_content = session_id
+            .is_none()
+            .then(|| Self::saved_draft_content(saved.thread_id, cx))
+            .flatten();
+        let view = self
+            .create_agent_thread_inner(
+                agent,
+                None,
+                Some(saved.thread_id),
+                session_id,
+                work_dirs,
+                title,
+                initial_content,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            )
+            .conversation_view;
+        // Leave the current chat selected while other editor tabs reattach.
+        self.insert_retained_thread(saved.thread_id, view.clone(), cx);
+        view
+    }
+
+    fn saved_draft_content(thread_id: ThreadId, cx: &App) -> Option<AgentInitialContent> {
+        crate::draft_prompt_store::read(thread_id, cx).map(|blocks| {
+            AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            }
+        })
+    }
+
     /// Opens one of Dispatch's saved conversations from the hub like a
     /// thread: what was said, each step, and a box for a follow-up.
     pub fn open_dispatch_conversation(
@@ -4893,6 +5313,15 @@ impl AgentPanel {
         let agent = Agent::Custom {
             id: AgentId(agent_servers::DISPATCH_AGENT_ID.into()),
         };
+        if let Some(view) = self
+            .explain_tabs
+            .iter()
+            .find(|view| view.read(cx).root_session_id.as_ref() == Some(&session_id))
+            .cloned()
+        {
+            self.select_explain_tab(view, window, cx);
+            return;
+        }
         let open = self
             .conversation_views()
             .into_iter()
@@ -4949,6 +5378,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AgentThread {
+        if !agent.is_dispatch() {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        }
         let resume_session_id = resume_thread_id.and_then(|tid| {
             ThreadMetadataStore::try_global(cx)
                 .and_then(|store| store.read(cx).entry(tid).and_then(|m| m.session_id.clone()))
@@ -4988,6 +5420,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AgentThread {
+        if !agent.is_dispatch() {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        }
         self.create_agent_thread_inner(
             agent,
             server_override,
@@ -5020,10 +5455,6 @@ impl AgentPanel {
         let thread_id = resume_thread_id.unwrap_or_else(ThreadId::new);
         let workspace = self.workspace.clone();
         let project = self.project.clone();
-
-        if !agent.is_dispatch() {
-            self.set_selected_agent_and_persist(agent.clone(), cx);
-        }
 
         let server = server_override
             .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));
@@ -7027,6 +7458,9 @@ impl Render for AgentPanel {
             .children(self.render_panel_thread_tabs(cx))
             .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
+                _ if self.explain_list_open && !self.explain_tabs.is_empty() => {
+                    parent.child(self.render_explain_list(cx))
+                }
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
                     parent.child(self.render_no_project_state(cx))
                 }
@@ -10247,6 +10681,22 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_agent_chat_opens_empty_explanation_manager(cx: &mut TestAppContext) {
+        cx.update(conversation_tab::init);
+        let (panel, mut cx) = setup_panel(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+        });
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        cx.run_until_parked();
+        let button = cx.debug_bounds("open-explanation-manager").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("explain-list").is_some());
+    }
+
+    #[gpui::test]
     async fn test_agent_chat_tabs_can_be_closed_and_reopened(cx: &mut TestAppContext) {
         cx.update(conversation_tab::init);
         let (panel, mut cx) = setup_panel(cx).await;
@@ -10321,6 +10771,111 @@ mod tests {
             conversation.read_with(&cx, |view, _| view.editor_tab()),
             Some(reopened)
         );
+    }
+
+    #[gpui::test]
+    async fn test_workspace_restores_open_agent_chats_before_the_panel_loads(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(conversation_tab::init);
+        let (panel, mut cx) = setup_panel(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        let (workspace_id, app_state) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_random_database_id();
+            workspace.add_panel(panel.clone(), window, cx);
+            (
+                workspace.database_id().unwrap(),
+                workspace.app_state().clone(),
+            )
+        });
+        workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.flush_serialization(window, cx)
+            })
+            .await;
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let first = active_thread_id(&panel, &cx);
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
+        let second = active_thread_id(&panel, &cx);
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let closed = active_thread_id(&panel, &cx);
+
+        workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                let pane = workspace.active_pane().clone();
+                let (first_tab, closed_tab) = {
+                    let pane = pane.read(cx);
+                    let find_tab = |id| {
+                        pane.items_of_type::<ConversationTab>()
+                            .find(|tab| tab.read(cx).thread_id(cx) == id)
+                            .unwrap()
+                    };
+                    (find_tab(first), find_tab(closed))
+                };
+                workspace.activate_item(&first_tab, true, true, window, cx);
+                pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(
+                        closed_tab.entity_id(),
+                        workspace::SaveIntent::Close,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .await
+            .unwrap();
+
+        workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.flush_serialization(window, cx)
+            })
+            .await;
+
+        let reopened_window = cx
+            .update(|_, cx| {
+                workspace::open_workspace_by_id(workspace_id, app_state, None, false, cx)
+            })
+            .await
+            .unwrap();
+        let (restored, async_cx) = reopened_window
+            .update(&mut cx, |multi_workspace, window, cx| {
+                (multi_workspace.workspace().clone(), window.to_async(cx))
+            })
+            .unwrap();
+        let tabs = restored.read_with(&cx, |workspace, cx| {
+            assert!(workspace.panel::<AgentPanel>(cx).is_none());
+            let pane = workspace.active_pane().read(cx);
+            let tabs = pane.items_of_type::<ConversationTab>().collect::<Vec<_>>();
+            assert_eq!(
+                tabs.iter()
+                    .map(|tab| tab.read(cx).thread_id(cx))
+                    .collect::<Vec<_>>(),
+                vec![first, second],
+            );
+            assert_eq!(pane.active_item().unwrap().item_id(), tabs[0].entity_id());
+            tabs
+        });
+
+        let restored_panel = AgentPanel::load(restored.downgrade(), async_cx)
+            .await
+            .unwrap();
+        reopened_window
+            .update(&mut cx, |_, window, cx| {
+                restored.update(cx, |workspace, cx| {
+                    workspace.add_panel(restored_panel.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        restored_panel.read_with(&cx, |panel, cx| {
+            for (thread_id, tab) in [first, second].into_iter().zip(tabs) {
+                let view = panel.conversation_view_for_id(&thread_id, cx).unwrap();
+                assert_eq!(view.read(cx).editor_tab(), Some(tab));
+            }
+        });
     }
 
     async fn setup_visible_panel(

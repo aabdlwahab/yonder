@@ -22,6 +22,8 @@ use terminal_view::TerminalView;
 use theme_settings::ThemeSettings;
 use ui::{Context, TextSize};
 use workspace::Workspace;
+use db::kvp::KeyValueStore;
+use util::ResultExt as _;
 
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
 
@@ -307,6 +309,15 @@ impl EntryViewState {
         );
         let run_terminal_lifecycle =
             matches!(tool_call_sync, ToolCallSync::Live | ToolCallSync::Restore);
+        // Read now; the view is made once the thread is no longer borrowed.
+        let conversation = thread.read(cx).session_id().clone();
+        let explain_scene = match thread.read(cx).entries().get(index) {
+            Some(AgentThreadEntry::ToolCall(tool_call)) => tool_call
+                .meta
+                .as_ref()
+                .and_then(explain_ui::Scene::from_meta),
+            _ => None,
+        };
         let Some(thread_entry) = thread.read(cx).entries().get(index) else {
             return;
         };
@@ -414,6 +425,7 @@ impl EntryViewState {
                                 patch_hunk_ids: HashSet::default(),
                                 restored_view_ids: HashSet::default(),
                                 focus_handle: cx.focus_handle(),
+                                scene: None,
                             }),
                         );
                         let Some(Entry::ToolCall(tool_call)) = self.entries.get_mut(index) else {
@@ -600,6 +612,63 @@ impl EntryViewState {
                 }
             }
         };
+
+        if let Some(scene) = explain_scene
+            && let Some(Entry::ToolCall(tool_call)) = self.entries.get_mut(index)
+        {
+            if let Some(view) = &tool_call.scene {
+                if view.update(cx, |view, cx| view.extend(scene, cx)) {
+                    let scene = view.downgrade();
+                    cx.defer(move |cx| crate::explain_voice::toggle(scene, conversation, cx));
+                }
+                return;
+            }
+            let play = matches!(tool_call_sync, ToolCallSync::Live);
+            let thread = thread.downgrade();
+            let key = scene.lesson_id.as_ref().map(|id| format!("explain-position/{conversation}/{id}"));
+            let view = cx.new(|cx| {
+                let mut view = explain_ui::ExplainScene::new(scene, play, cx);
+                if let Some(key) = key {
+                    let position = KeyValueStore::global(cx).read_kvp(&key).log_err()
+                        .flatten().and_then(|value| value.parse().ok()).unwrap_or(0);
+                    view.set_position_handler(position, move |position, cx| {
+                        let key = key.clone();
+                        let store = KeyValueStore::global(cx);
+                        cx.background_spawn(async move {
+                            store.write_kvp(key, position.to_string()).await.log_err();
+                        }).detach();
+                    }, cx);
+                }
+                let this = cx.entity().downgrade();
+                let conversation = conversation.clone();
+                let voice = conversation.clone();
+                view.set_listen_handler(move |_, cx| {
+                    crate::explain_voice::toggle(this.clone(), voice.clone(), cx)
+                });
+                let this = cx.entity().downgrade();
+                view.set_question_handler(move |question, cx| {
+                    crate::explain_voice::stop(&conversation, cx);
+                    let Some(thread) = thread.upgrade() else { return };
+                    let submission = thread.update(cx, |thread, cx| {
+                        thread.send(vec![question.as_str().into()], cx)
+                    });
+                    let this = this.clone();
+                    cx.spawn(async move |cx| {
+                        if let Err(error) = submission.await {
+                            this.update(cx, |view, cx| {
+                                view.set_voice_error(Some(format!("السؤال ما اتبعتش: {error:#}").into()), cx);
+                            }).ok();
+                        }
+                    }).detach();
+                });
+                view
+            });
+            if view.read(cx).can_autoplay_voice() {
+                let scene = view.downgrade();
+                cx.defer(move |cx| crate::explain_voice::toggle(scene, conversation, cx));
+            }
+            tool_call.scene = Some(view);
+        }
     }
 
     fn set_entry(&mut self, index: usize, entry: Entry) {
@@ -714,6 +783,8 @@ pub struct ToolCallEntry {
     patch_hunk_ids: HashSet<EntityId>,
     restored_view_ids: HashSet<EntityId>,
     focus_handle: FocusHandle,
+    /// شعبنهالي's steps, when the hub put them on this tool call.
+    scene: Option<Entity<explain_ui::ExplainScene>>,
 }
 
 #[derive(Debug)]
@@ -742,6 +813,14 @@ impl Entry {
             Self::ToolCall(tool_call) => Some(tool_call.focus_handle.clone()),
             Self::Elicitation { focus_handle } => Some(focus_handle.clone()),
             Self::ContextCompaction => None,
+        }
+    }
+
+    /// شعبنهالي's steps on this tool call, if it carries them.
+    pub fn explain_scene(&self) -> Option<&Entity<explain_ui::ExplainScene>> {
+        match self {
+            Self::ToolCall(tool_call) => tool_call.scene.as_ref(),
+            _ => None,
         }
     }
 
