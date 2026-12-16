@@ -40,9 +40,13 @@ tag="apt"
 keyring_name="yonder-archive-keyring.asc"
 export GNUPGHOME="${YONDER_APT_GNUPGHOME:-${HOME}/.config/yonder/apt-signing}"
 
-for tool in gpg gh shasum md5 gzip; do
+for tool in gpg gh shasum gzip; do
   command -v "${tool}" >/dev/null || { echo "${tool} isn't installed." >&2; exit 1; }
 done
+# md5sum on Linux (GitHub's runners), md5 on a Mac.
+md5_of() {
+  if command -v md5sum >/dev/null; then md5sum "$1" | cut -d' ' -f1; else md5 -q "$1"; fi
+}
 
 shopt -s nullglob
 debs=(target/release/yonder_*_amd64.deb)
@@ -93,7 +97,7 @@ control="$(tar -xOf "${deb}" control.tar.xz | tar -xOf - ./control | sed -e '/^[
   printf '%s\n' "${control}"
   echo "Filename: ${tag}/${deb_name}"
   echo "Size: $(wc -c < "${deb}" | tr -d ' ')"
-  echo "MD5sum: $(md5 -q "${deb}")"
+  echo "MD5sum: $(md5_of "${deb}")"
   echo "SHA1: $(shasum -a 1 "${deb}" | cut -d' ' -f1)"
   echo "SHA256: $(shasum -a 256 "${deb}" | cut -d' ' -f1)"
   echo
@@ -115,7 +119,7 @@ hashes() {
   echo "Architectures: amd64"
   echo "Date: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S UTC')"
   echo "Description: Yonder, the editor for code on your other machines"
-  hashes MD5Sum "md5 -r"
+  hashes MD5Sum md5_of
   hashes SHA1 "shasum -a 1"
   hashes SHA256 "shasum -a 256"
 } > "${out}/Release"
