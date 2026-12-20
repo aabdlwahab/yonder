@@ -343,9 +343,7 @@ impl HubSync {
             Duration::from_secs(20),
             cx,
         );
-        cx.background_spawn(async move {
-            Ok(acp::SessionId::new(request.await?.conversation))
-        })
+        cx.background_spawn(async move { Ok(acp::SessionId::new(request.await?.conversation)) })
     }
 
     /// Sends or drops a message شعبنهالي prepared for its thread.
@@ -411,11 +409,11 @@ impl HubSync {
         if !matches!(self.status, HubStatus::Connected { .. }) {
             return Task::ready(Err(anyhow!("Connect to the Yonder hub first.")));
         }
-        let address = address.to_owned();
+        let dialer = agent_servers::HubDialer::new(address, cx);
         let token = token.clone();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
-            let request = agent_servers::call_hub(&address, &token, calls);
+            let request = agent_servers::call_hub(&dialer, &token, calls);
             futures::pin_mut!(request);
             match select(request, executor.timer(timeout)).await {
                 Either::Left((result, _)) => {
@@ -486,8 +484,9 @@ impl HubSync {
                 }
             };
             loop {
+                let dialer = cx.update(|cx| agent_servers::HubDialer::new(&address, cx));
                 let result = agent_servers::call_hub(
-                    &address,
+                    &dialer,
                     &token,
                     vec![
                         ("_yonder/hub/machines", json!({})),
@@ -507,7 +506,7 @@ impl HubSync {
                 let mut interval = SYNC_INTERVAL;
                 if connected {
                     let listed = agent_servers::call_hub(
-                        &address,
+                        &dialer,
                         &token,
                         vec![(
                             agent_servers::DISPATCH_CONVERSATIONS_METHOD,
@@ -626,9 +625,10 @@ impl HubSync {
             return;
         }
         let count = sessions.len();
+        let dialer = agent_servers::HubDialer::new(&address, cx);
         cx.background_spawn(async move {
             match agent_servers::call_hub(
-                &address,
+                &dialer,
                 &token,
                 vec![("_yonder/hub/import", json!({ "sessions": sessions }))],
             )

@@ -682,12 +682,22 @@ fn route_satisfied(
     }
 }
 
-fn set_fleet_route(route: Option<String>, cx: &mut App) {
-    let routes = cx.default_global::<SshRoutes>();
-    if routes.fleet == route {
-        return;
+/// Sets the network for every machine. It also drops each machine's own
+/// network, since those would otherwise keep winning over this choice.
+/// Returns whether anything changed.
+fn choose_fleet_route(routes: &mut SshRoutes, route: Option<String>) -> bool {
+    if routes.fleet == route && routes.pins.is_empty() {
+        return false;
     }
     routes.fleet = route;
+    routes.pins.clear();
+    true
+}
+
+fn set_fleet_route(route: Option<String>, cx: &mut App) {
+    if !choose_fleet_route(cx.default_global::<SshRoutes>(), route) {
+        return;
+    }
     save_routes(cx);
     // Deferred so every window is back in the app: the one handling this
     // click is checked out while its handlers run.
@@ -2143,6 +2153,29 @@ mod tests {
         routes.fleet = Some("Home".to_string());
         assert!(route_satisfied(&machine, &routes, &office));
         assert_eq!(chosen_route(&machine, &routes), None);
+    }
+
+    #[test]
+    fn choosing_a_network_for_every_machine_drops_machine_pins() {
+        let machine = two_network_machine("10.0.0.6", "gpu-06.ts.net");
+        let office = ConnectionRoute {
+            label: Some("Office".to_string()),
+            host: "10.0.0.6".to_string(),
+            is_primary: true,
+        };
+        let mut routes = SshRoutes::default();
+        routes.fleet = Some("Office".to_string());
+        routes
+            .pins
+            .insert(machine.connection_string(), "Tailscale".to_string());
+        assert!(!route_satisfied(&machine, &routes, &office));
+
+        // Picking the network it already shows still clears the pin.
+        assert!(choose_fleet_route(&mut routes, Some("Office".to_string())));
+        assert!(routes.pins.is_empty());
+        assert!(route_satisfied(&machine, &routes, &office));
+
+        assert!(!choose_fleet_route(&mut routes, Some("Office".to_string())));
     }
 
     #[test]

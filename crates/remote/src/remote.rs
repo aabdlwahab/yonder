@@ -17,7 +17,7 @@ pub use remote_identity::RemoteConnectionIdentity;
 pub use transport::docker::DockerConnectionOptions;
 pub use transport::ssh::{
     AddressCheck, ConnectionRoute, SshConnectionOptions, SshPortForwardOption, SshRoutes,
-    SshSecondaryHost, check_address, primary_answers, route_names,
+    SshSecondaryHost, SshTunnel, check_address, open_ssh_tunnel, primary_answers, route_names,
 };
 pub use transport::wsl::WslConnectionOptions;
 #[cfg(target_os = "windows")]

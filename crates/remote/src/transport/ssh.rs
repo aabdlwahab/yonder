@@ -45,10 +45,12 @@ const SERVER_BINARY_CHECK_ATTEMPTS: u32 = 3;
 const SERVER_BINARY_CHECK_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 mod address;
+mod tunnel;
 
 pub use address::{
     AddressCheck, ConnectionRoute, SshRoutes, check_address, primary_answers, route_names,
 };
+pub use tunnel::{SshTunnel, open_ssh_tunnel};
 
 /// The user canceled the SSH password or passphrase prompt.
 #[derive(Debug)]
