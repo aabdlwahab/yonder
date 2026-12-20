@@ -21,21 +21,164 @@ use settings::{AgentConfigOptionValue, RegisterSetting, Settings};
 
 use crate::{AcpV2Connection, AgentServer, AgentServerDelegate, CustomAgentServer};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, RegisterSetting)]
+#[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
 pub struct HubSettings {
     /// `host:port` of the hub, when one is configured.
     pub address: Option<String>,
     pub enabled: bool,
+    /// The machine to reach the hub through over SSH, when one is set and
+    /// found in `ssh_connections`.
+    pub ssh: Option<settings::SshConnection>,
 }
 
 impl Settings for HubSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let hub = content.remote.hub.clone().unwrap_or_default();
         let address = hub.address.filter(|address| !address.trim().is_empty());
+        let ssh = hub
+            .ssh_machine
+            .filter(|machine| !machine.trim().is_empty())
+            .and_then(|machine| {
+                let connections = content
+                    .remote
+                    .ssh_connections
+                    .as_deref()
+                    .unwrap_or_default();
+                let found = ssh_machine(connections, machine.trim()).cloned();
+                if found.is_none() {
+                    log::warn!("hub.ssh_machine {machine:?} isn't in ssh_connections");
+                }
+                found
+            });
         Self {
             enabled: address.is_some() && hub.enabled.unwrap_or(true),
             address,
+            ssh,
         }
+    }
+}
+
+/// The `ssh_connections` entry named `machine`, by nickname or host.
+fn ssh_machine<'a>(
+    connections: &'a [settings::SshConnection],
+    machine: &str,
+) -> Option<&'a settings::SshConnection> {
+    connections
+        .iter()
+        .find(|connection| connection.nickname.as_deref() == Some(machine))
+        .or_else(|| {
+            connections
+                .iter()
+                .find(|connection| connection.host == machine)
+        })
+}
+
+/// How to open a connection to the hub right now: directly, or through an SSH
+/// tunnel to the hub's machine on the network chosen for it. Build one just
+/// before connecting so it follows the current network choice.
+#[derive(Clone)]
+pub struct HubDialer {
+    address: String,
+    through: Option<Through>,
+}
+
+#[derive(Clone)]
+struct Through {
+    options: remote::SshConnectionOptions,
+    route: Option<String>,
+    executor: gpui::BackgroundExecutor,
+}
+
+/// The one tunnel all hub connections share, and what it was opened for.
+struct OpenTunnel {
+    key: String,
+    tunnel: remote::SshTunnel,
+}
+
+static TUNNEL: std::sync::LazyLock<smol::lock::Mutex<Option<OpenTunnel>>> =
+    std::sync::LazyLock::new(|| smol::lock::Mutex::new(None));
+
+impl HubDialer {
+    pub fn new(address: &str, cx: &App) -> Self {
+        let through = HubSettings::get_global(cx).ssh.clone().map(|connection| {
+            let options = remote::SshConnectionOptions::from(connection);
+            let route = cx
+                .try_global::<remote::SshRoutes>()
+                .and_then(|routes| routes.route_for(&options))
+                .map(str::to_owned);
+            Through {
+                options,
+                route,
+                executor: cx.background_executor().clone(),
+            }
+        });
+        Self {
+            address: address.to_string(),
+            through,
+        }
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Opens a TCP stream to the hub.
+    pub async fn connect(&self) -> Result<smol::net::TcpStream> {
+        let Some(through) = &self.through else {
+            return smol::net::TcpStream::connect(&self.address)
+                .await
+                .with_context(|| format!("connecting to the Yonder hub at {}", self.address));
+        };
+        let key = format!(
+            "{} {} {}",
+            through.options.connection_string(),
+            through.route.as_deref().unwrap_or("auto"),
+            self.address
+        );
+        // A tunnel that stopped, or was opened for another network, is
+        // replaced; a connect that fails on a running tunnel gets one retry
+        // on a new tunnel, since the network may have changed under it.
+        for attempt in 0..2 {
+            let port = {
+                let mut open = TUNNEL.lock().await;
+                let reusable = open.as_mut().is_some_and(|open| {
+                    attempt == 0 && open.key == key && open.tunnel.is_running()
+                });
+                if !reusable {
+                    *open = None;
+                    let tunnel = remote::open_ssh_tunnel(
+                        &through.options,
+                        through.route.as_deref(),
+                        &self.address,
+                        &through.executor,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "opening an SSH tunnel to the Yonder hub through {}",
+                            through.options.connection_string()
+                        )
+                    })?;
+                    *open = Some(OpenTunnel {
+                        key: key.clone(),
+                        tunnel,
+                    });
+                }
+                open.as_ref().map(|open| open.tunnel.port())
+            };
+            let Some(port) = port else { continue };
+            match smol::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) if attempt == 0 => {
+                    log::info!("hub tunnel on port {port} failed ({error}); opening a new one");
+                }
+                Err(error) => {
+                    return Err(error)
+                        .context("connecting to the Yonder hub through its SSH tunnel");
+                }
+            }
+        }
+        anyhow::bail!("couldn't reach the Yonder hub through SSH")
     }
 }
 
@@ -125,11 +268,10 @@ impl AgentServer for HubAgentServer {
         let agent_id = self.agent_id();
         let route = self.route.clone();
         let store = delegate.store.downgrade();
+        let dialer = HubDialer::new(&route.address, cx);
         cx.spawn(async move |cx| {
             let url = route.url(&route.agent_path(&agent_id));
-            let stream = smol::net::TcpStream::connect(&route.address)
-                .await
-                .with_context(|| format!("connecting to the Yonder hub at {}", route.address))?;
+            let stream = dialer.connect().await?;
             let (socket, _) = async_tungstenite::client_async(url, stream)
                 .await
                 .context("opening the Yonder hub connection")?;
@@ -329,18 +471,16 @@ pub async fn write_hub_token(address: &str, token: &str, cx: &gpui::AsyncApp) ->
 
 /// Calls hub-wide methods (`_yonder/hub/*`) in order and returns their results.
 pub async fn call_hub(
-    address: &str,
+    dialer: &HubDialer,
     token: &str,
     calls: Vec<(&str, serde_json::Value)>,
 ) -> Result<Vec<serde_json::Value>> {
     let route = HubRoute {
-        address: address.to_string(),
+        address: dialer.address().to_string(),
         token: token.to_string(),
         machine: String::new(),
     };
-    let stream = smol::net::TcpStream::connect(address)
-        .await
-        .with_context(|| format!("connecting to the Yonder hub at {address}"))?;
+    let stream = dialer.connect().await?;
     let (mut socket, _) = async_tungstenite::client_async(route.url("/hub"), stream)
         .await
         .context("opening the Yonder hub connection")?;
@@ -388,20 +528,18 @@ pub async fn call_hub(
 /// WebRTC answer (`{"type": "answer", "sdp"}`), errors and its end. The call
 /// lasts as long as this future runs; dropping it hangs up.
 pub async fn hub_voice(
-    address: String,
+    dialer: HubDialer,
     token: String,
     offer: String,
     explain: Option<String>,
     updates: futures::channel::mpsc::UnboundedSender<serde_json::Value>,
 ) -> Result<()> {
     let route = HubRoute {
-        address: address.clone(),
+        address: dialer.address().to_string(),
         token,
         machine: String::new(),
     };
-    let stream = smol::net::TcpStream::connect(&address)
-        .await
-        .with_context(|| format!("connecting to the Yonder hub at {address}"))?;
+    let stream = dialer.connect().await?;
     let (mut socket, _) = async_tungstenite::client_async(route.url("/hub"), stream)
         .await
         .context("opening the Yonder hub connection")?;
@@ -456,7 +594,30 @@ mod tests {
         HubSettings {
             address: Some("100.80.18.21:7766".into()),
             enabled,
+            ssh: None,
         }
+    }
+
+    #[test]
+    fn the_hub_machine_is_found_by_nickname_then_host() {
+        let connection = |host: &str, nickname: Option<&str>| settings::SshConnection {
+            host: host.to_string(),
+            nickname: nickname.map(str::to_string),
+            ..Default::default()
+        };
+        let connections = vec![
+            connection("172.17.21.106", Some("gpu-06")),
+            connection("172.17.21.107", Some("gpu-07")),
+        ];
+        assert_eq!(
+            ssh_machine(&connections, "gpu-06").map(|found| found.host.as_str()),
+            Some("172.17.21.106")
+        );
+        assert_eq!(
+            ssh_machine(&connections, "172.17.21.107").map(|found| found.host.as_str()),
+            Some("172.17.21.107")
+        );
+        assert!(ssh_machine(&connections, "gpu-08").is_none());
     }
 
     #[test]

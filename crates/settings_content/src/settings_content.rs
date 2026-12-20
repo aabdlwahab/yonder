@@ -1448,6 +1448,13 @@ pub struct HubSettingsContent {
     ///
     /// Default: true when an address is set
     pub enabled: Option<bool>,
+    /// Reach the hub through SSH to this machine, named by its `nickname` or
+    /// `host` in `ssh_connections`. The tunnel uses the machine's chosen
+    /// network, so the hub works on any network that reaches the machine.
+    /// `address` is then the hub's address as that machine sees it.
+    ///
+    /// Default: null (connect to `address` directly)
+    pub ssh_machine: Option<String>,
 }
 
 #[with_fallible_options]

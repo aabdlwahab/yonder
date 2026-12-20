@@ -131,13 +131,22 @@ fn start_call(
     else {
         log::warn!("شعبنهالي voice: not connected to the hub");
         view.update(cx, |view, cx| {
-            view.set_voice_error(Some("مش متوصل بالـ hub. شغّل Tailscale وجرب تاني.".into()), cx)
+            view.set_voice_error(
+                Some("مش متوصل بالـ hub. شغّل Tailscale وجرب تاني.".into()),
+                cx,
+            )
         });
         return;
     };
     log::info!("شعبنهالي voice: starting for {conversation}");
     let start = view.read(cx).index();
-    let steps = view.read(cx).steps().iter().skip(start).cloned().collect::<Vec<_>>();
+    let steps = view
+        .read(cx)
+        .steps()
+        .iter()
+        .skip(start)
+        .cloned()
+        .collect::<Vec<_>>();
     view.update(cx, |view, cx| view.set_voice(Voice::Connecting, cx));
     let call = cx.spawn({
         let scene = scene.clone();
@@ -197,8 +206,9 @@ async fn run(
     let (call, offer) = RealtimeVoice::start(voice_events, cx).await?;
     log::info!("شعبنهالي voice: offer ready");
     let (hub_updates, mut hub) = mpsc::unbounded();
+    let dialer = cx.update(|cx| agent_servers::HubDialer::new(&address, cx));
     let _signal = cx.background_spawn(agent_servers::hub_voice(
-        address,
+        dialer,
         token,
         offer,
         Some(conversation.to_string()),
@@ -210,7 +220,10 @@ async fn run(
         if scene.upgrade().is_none() {
             return Ok(());
         }
-        let quiet = cx.background_executor().timer(Duration::from_secs(5)).fuse();
+        let quiet = cx
+            .background_executor()
+            .timer(Duration::from_secs(5))
+            .fuse();
         futures::pin_mut!(quiet);
         futures::select_biased! {
             update = hub.next() => {
