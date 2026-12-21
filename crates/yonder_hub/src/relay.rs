@@ -1444,7 +1444,7 @@ impl Relay {
                     .get(&session_id)
                     .is_some_and(|session| session.meta.state == "running")
                 {
-                    return fail(-32000, "Dispatch is still answering in this conversation");
+                    return fail(-32603, "Dispatch is still answering in this conversation");
                 }
                 let prompt = prompt_text(message.pointer("/params/prompt"));
                 if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -3051,8 +3051,10 @@ pub(crate) fn result_response(id: &Value, result: Value) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
+/// The hub's own refusals. They use JSON-RPC's internal error code: ACP's
+/// -32000 means "sign in", which made apps label them "Authentication required".
 pub(crate) fn error_response(id: &Value, message: &str) -> String {
-    error_response_with_code(id, -32000, message)
+    error_response_with_code(id, -32603, message)
 }
 
 fn error_response_with_code(id: &Value, code: i64, message: &str) -> String {

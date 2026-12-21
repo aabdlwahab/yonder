@@ -516,6 +516,79 @@ pub struct ThreadMetadataStore {
     _db_operations_task: Task<()>,
 }
 
+/// Keeps what a stale copy of a chat knew that the row being kept doesn't.
+fn fill_in_from(kept: &mut ThreadMetadata, copy: ThreadMetadata) {
+    if kept.title.is_none() {
+        kept.title = copy.title;
+    }
+    if kept.title_override.is_none() {
+        kept.title_override = copy.title_override;
+    }
+    kept.created_at = match (kept.created_at, copy.created_at) {
+        (Some(kept), Some(copy)) => Some(kept.min(copy)),
+        (kept, copy) => kept.or(copy),
+    };
+    kept.interacted_at = kept.interacted_at.max(copy.interacted_at);
+    kept.updated_at = kept.updated_at.max(copy.updated_at);
+}
+
+struct MergedRows {
+    rows: Vec<ThreadMetadata>,
+    /// Rows that took in what a removed copy knew and need saving again.
+    changed: Vec<ThreadMetadata>,
+    removed: Vec<ThreadId>,
+}
+
+/// Keeps one row per chat, the most recently updated one.
+fn merge_rows_for_the_same_chat(rows: Vec<ThreadMetadata>) -> MergedRows {
+    let mut kept: Vec<ThreadMetadata> = Vec::with_capacity(rows.len());
+    let mut by_session: HashMap<acp::SessionId, usize> = HashMap::default();
+    let mut copies: Vec<(usize, ThreadMetadata)> = Vec::new();
+    for row in rows {
+        let Some(session_id) = row.session_id.clone() else {
+            kept.push(row);
+            continue;
+        };
+        match by_session.get(&session_id) {
+            None => {
+                by_session.insert(session_id, kept.len());
+                kept.push(row);
+            }
+            Some(&index) => {
+                let current = &kept[index];
+                let newer = (row.updated_at, row.title.is_some())
+                    > (current.updated_at, current.title.is_some());
+                if newer {
+                    let copy = std::mem::replace(&mut kept[index], row);
+                    copies.push((index, copy));
+                } else {
+                    copies.push((index, row));
+                }
+            }
+        }
+    }
+
+    let mut removed = Vec::with_capacity(copies.len());
+    let mut changed_indexes = Vec::new();
+    for (index, copy) in copies {
+        removed.push(copy.thread_id);
+        let before = kept[index].clone();
+        fill_in_from(&mut kept[index], copy);
+        if kept[index] != before && !changed_indexes.contains(&index) {
+            changed_indexes.push(index);
+        }
+    }
+    let changed = changed_indexes
+        .into_iter()
+        .map(|index| kept[index].clone())
+        .collect();
+    MergedRows {
+        rows: kept,
+        changed,
+        removed,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum DbOperation {
     Upsert(ThreadMetadata),
@@ -679,8 +752,22 @@ impl ThreadMetadataStore {
                     this.threads_by_main_paths.clear();
                     this.threads_by_session.clear();
 
-                    for row in rows {
+                    let merged = merge_rows_for_the_same_chat(rows);
+                    for row in merged.rows {
                         this.cache_thread_metadata(row);
+                    }
+                    if !merged.removed.is_empty() {
+                        log::info!("merged {} duplicate thread list rows", merged.removed.len());
+                    }
+                    for thread in merged.changed {
+                        this.pending_thread_ops_tx
+                            .try_send(DbOperation::Upsert(thread))
+                            .log_err();
+                    }
+                    for thread_id in merged.removed {
+                        this.pending_thread_ops_tx
+                            .try_send(DbOperation::Delete(thread_id))
+                            .log_err();
                     }
 
                     cx.notify();
@@ -744,7 +831,25 @@ impl ThreadMetadataStore {
         self.save(metadata, cx);
     }
 
-    fn save_internal(&mut self, metadata: ThreadMetadata) {
+    fn save_internal(&mut self, mut metadata: ThreadMetadata) {
+        // A chat has one row. Another row for the same session is a stale
+        // copy, e.g. one the hub sync added while this thread was starting,
+        // and opening it would act on the chat with an out-of-date agent.
+        if let Some(other_id) = metadata
+            .session_id
+            .as_ref()
+            .and_then(|session_id| self.threads_by_session.get(session_id))
+            .copied()
+            .filter(|other_id| *other_id != metadata.thread_id)
+        {
+            if let Some(other) = self.uncache_thread(other_id) {
+                fill_in_from(&mut metadata, other);
+            }
+            self.pending_thread_ops_tx
+                .try_send(DbOperation::Delete(other_id))
+                .log_err();
+        }
+
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
             if thread.folder_paths() != metadata.folder_paths() {
                 if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
@@ -767,6 +872,27 @@ impl ThreadMetadataStore {
         self.pending_thread_ops_tx
             .try_send(DbOperation::Upsert(metadata))
             .log_err();
+    }
+
+    /// Drops a thread from the in-memory indexes, leaving the database alone.
+    fn uncache_thread(&mut self, thread_id: ThreadId) -> Option<ThreadMetadata> {
+        let thread = self.threads.remove(&thread_id)?;
+        if let Some(session_id) = &thread.session_id
+            && self.threads_by_session.get(session_id) == Some(&thread_id)
+        {
+            self.threads_by_session.remove(session_id);
+        }
+        if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
+            thread_ids.remove(&thread_id);
+        }
+        if !thread.main_worktree_paths().is_empty()
+            && let Some(thread_ids) = self
+                .threads_by_main_paths
+                .get_mut(thread.main_worktree_paths())
+        {
+            thread_ids.remove(&thread_id);
+        }
+        Some(thread)
     }
 
     fn cache_thread_metadata(&mut self, metadata: ThreadMetadata) {
@@ -1140,23 +1266,7 @@ impl ThreadMetadataStore {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        if let Some(thread) = self.threads.get(&thread_id) {
-            if let Some(sid) = &thread.session_id {
-                self.threads_by_session.remove(sid);
-            }
-            if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
-                thread_ids.remove(&thread_id);
-            }
-            if !thread.main_worktree_paths().is_empty() {
-                if let Some(thread_ids) = self
-                    .threads_by_main_paths
-                    .get_mut(thread.main_worktree_paths())
-                {
-                    thread_ids.remove(&thread_id);
-                }
-            }
-        }
-        self.threads.remove(&thread_id);
+        self.uncache_thread(thread_id);
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
             .log_err();
@@ -2056,6 +2166,78 @@ mod tests {
             assert_eq!(metadata.title_override.as_deref(), Some("User Title"));
             assert_eq!(metadata.display_title().as_ref(), "User Title");
         });
+    }
+
+    #[gpui::test]
+    async fn saving_a_chat_drops_a_stale_copy_of_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let now = Utc::now();
+        let mut stale = make_metadata(
+            "chat",
+            "",
+            now - chrono::Duration::hours(1),
+            PathList::default(),
+        );
+        stale.agent_id = AgentId("claude-acp@WORK".into());
+        let mut live = make_metadata("chat", "Well ties", now, PathList::default());
+        live.agent_id = AgentId("claude-acp@personal".into());
+        live.created_at = None;
+        let (stale_id, live_id) = (stale.thread_id, live.thread_id);
+
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(stale, cx);
+                store.save(live, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            let store = store.read(cx);
+            assert!(store.entry(stale_id).is_none());
+            let kept = store
+                .entry_by_session(&acp::SessionId::new("chat"))
+                .expect("the chat keeps one row");
+            assert_eq!(kept.thread_id, live_id);
+            assert_eq!(kept.agent_id.as_ref(), "claude-acp@personal");
+            assert_eq!(kept.created_at, Some(now - chrono::Duration::hours(1)));
+            assert_eq!(store.entries().count(), 1);
+        });
+    }
+
+    #[test]
+    fn loading_keeps_the_newest_row_for_each_chat() {
+        let now = Utc::now();
+        let mut stale = make_metadata(
+            "chat",
+            "",
+            now - chrono::Duration::hours(1),
+            PathList::default(),
+        );
+        stale.agent_id = AgentId("claude-acp@WORK".into());
+        stale.interacted_at = Some(now - chrono::Duration::hours(2));
+        let mut live = make_metadata("chat", "Well ties", now, PathList::default());
+        live.agent_id = AgentId("claude-acp@personal".into());
+        let other = make_metadata("other", "Other", now, PathList::default());
+        let mut draft = make_metadata("", "", now, PathList::default());
+        draft.session_id = None;
+        let (stale_id, live_id) = (stale.thread_id, live.thread_id);
+
+        let merged =
+            merge_rows_for_the_same_chat(vec![live.clone(), stale, other.clone(), draft.clone()]);
+
+        assert_eq!(merged.removed, vec![stale_id]);
+        assert_eq!(merged.rows.len(), 3);
+        assert_eq!(merged.rows[0].thread_id, live_id);
+        assert_eq!(merged.rows[0].agent_id.as_ref(), "claude-acp@personal");
+        assert_eq!(
+            merged.rows[0].interacted_at,
+            Some(now - chrono::Duration::hours(2))
+        );
+        assert_eq!(merged.changed, vec![merged.rows[0].clone()]);
+        assert_eq!(merged.rows[1], other);
+        assert_eq!(merged.rows[2], draft);
     }
 
     #[gpui::test]
